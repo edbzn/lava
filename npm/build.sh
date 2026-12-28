@@ -2,8 +2,6 @@
 # Builds npm/lava.wasm, and npm/LICENSE with the license of the Unicode data in it. It needs Blood, and `wasm-ld` of LLVM or Zig.
 set -eu
 cd "$(git rev-parse --show-toplevel)"
-# A build can link old code without it: https://github.com/anomalyco/blood/issues/2519
-export BLOOD_QUERY_V2_COLD=1
 mkdir -p target
 # 2,000 levels of the parser do not fit in the 1 MB of stack that Blood gives.
 if command -v wasm-ld > /dev/null; then linker=wasm-ld

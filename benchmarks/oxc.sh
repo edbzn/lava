@@ -3,8 +3,6 @@
 # early errors. It prints the tables of benchmarks/README.md.
 set -eu
 cd "$(git rev-parse --show-toplevel)"
-# A build can link old code without it: https://github.com/anomalyco/blood/issues/2519
-export BLOOD_QUERY_V2_COLD=1
 out=target/benchmarks
 mkdir -p $out/files
 while read -r sum name url; do

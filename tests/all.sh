@@ -2,8 +2,6 @@
 # Runs every check, and stops at the first that fails. The logs are in target/checks/. Takes about 5 minutes, after tools/fetch.sh.
 set -eu
 cd "$(git rev-parse --show-toplevel)"
-# A build can link old code without it: https://github.com/anomalyco/blood/issues/2519
-export BLOOD_QUERY_V2_COLD=1
 mkdir -p target/checks
 run() {
   name=$1

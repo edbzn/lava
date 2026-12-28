@@ -2,8 +2,6 @@
 set -eu
 cd "$(git rev-parse --show-toplevel)"
 out=target/verify
-# Else a planted bug can link the old code: https://github.com/anomalyco/blood/issues/2519
-export BLOOD_QUERY_V2_COLD=1
 usage() {
   cat <<'EOF'
 usage: verify-lava COMMAND
