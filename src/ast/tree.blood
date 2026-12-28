@@ -86,7 +86,8 @@ pub fn Tree.from_parts(move parts: TreeParts, source: [u8]) -> Tree
     Tree { source, nodes, lists, comments, texts, import_expressions, dialect, has_module_syntax, is_strict }
 }
 
-@inline
+// Runs for each node. With `@inline` alone, Blood 0.0.23 and later keep most calls, and parsing takes 3% more cycles.
+@inline(always)
 priv fn push_node(mut tree: Tree, start: u32, end: u32, data: Node.Data) -> NodeId {
     let id = node_id(tree.nodes.len())
     tree.nodes.push(Node { start, end, data })
