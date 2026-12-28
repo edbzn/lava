@@ -52,7 +52,15 @@ priv fn has_skipped(tree: Tree) -> bool {
 // The lists that go on after a wrong item.
 @repr(u8)
 @derive(Copy, Eq)
-priv enum ItemList { Program, Block, Cases, Case, Namespace, Members, TypeMembers }
+priv enum ItemList {
+    Program,
+    Block,
+    Cases,
+    Case,
+    Namespace,
+    Members,
+    TypeMembers,
+}
 
 // What an item may leave behind when it fails in its middle. A guess never does with what is not in `Checkpoint`.
 priv struct ItemMark {

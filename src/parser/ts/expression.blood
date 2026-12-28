@@ -3,7 +3,10 @@ namespace lava
 // Whether `(` belongs to the expression. After `new` and `@` it does not.
 @repr(u8)
 @derive(Copy, Eq)
-priv enum Calls { Taken, Left }
+priv enum Calls {
+    Taken,
+    Left,
+}
 
 // `a!`, `a<T>` and what may follow them as after any other expression.
 @inline(never)

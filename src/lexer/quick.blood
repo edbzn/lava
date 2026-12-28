@@ -12,7 +12,14 @@ namespace lava
 
 @repr(u8)
 @derive(Copy, Eq)
-priv enum Start.Kind { Trivia, Scan, Digit, SymbolIfAlone, Symbol, Word }
+priv enum Start.Kind {
+    Trivia,
+    Scan,
+    Digit,
+    SymbolIfAlone,
+    Symbol,
+    Word,
+}
 
 @align(4)
 @derive(Copy)
@@ -178,7 +185,10 @@ priv fn seek_block(mut blocks: Blocks, source: [u8], start: u64) {
 // After a `.` every word is a name, so the lookup of keywords can be left out.
 @repr(u8)
 @derive(Copy)
-priv enum Words { Keywords, Names }
+priv enum Words {
+    Keywords,
+    Names,
+}
 
 @inline(always)
 @overflow(wrap)

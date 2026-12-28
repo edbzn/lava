@@ -2,7 +2,11 @@ namespace lava
 
 @repr(u8)
 @derive(Copy, Eq)
-priv enum PrivateKind { Getter, Setter, Other }
+priv enum PrivateKind {
+    Getter,
+    Setter,
+    Other,
+}
 
 @derive(Copy)
 priv struct PrivateMember {

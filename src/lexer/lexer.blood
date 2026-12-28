@@ -4,7 +4,10 @@ namespace lava
 /// The HTML-like comments `<!--` and `-->` are only recognized in `Script` mode.
 @repr(u8)
 @derive(Copy, Eq, Show, std.Enum)
-pub enum Lexer.Mode { Script, Module }
+pub enum Lexer.Mode {
+    Script,
+    Module,
+}
 
 /// A lexer for one source. It is public only for the tools of this repository, and may change.
 pub struct Lexer {

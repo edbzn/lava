@@ -4,7 +4,11 @@ namespace lava
 // the middle of `a ? b : c`, where it could start a return type. Brackets of any kind take it away.
 @repr(u8)
 @derive(Copy, Eq)
-priv enum Stop { Nothing, In, Colon }
+priv enum Stop {
+    Nothing,
+    In,
+    Colon,
+}
 
 // Where the parser is: before the first operand, or past it, with the operand in `parser.operand`.
 priv trait Entry {

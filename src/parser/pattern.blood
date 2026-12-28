@@ -3,7 +3,10 @@ namespace lava
 // What the names of a pattern do: name something that exists, or make it.
 @repr(u8)
 @derive(Copy, Eq)
-priv enum PatternUse { Assignment, Binding }
+priv enum PatternUse {
+    Assignment,
+    Binding,
+}
 
 // https://tc39.es/ecma262/#sec-destructuring-assignment
 priv fn to_target(mut parser: Parser, target: NodeId) fails { Error } {

@@ -1,7 +1,10 @@
 namespace lava
 
 @derive(Copy)
-priv enum JsxStep { Text, Value }
+priv enum JsxStep {
+    Text,
+    Value,
+}
 
 priv fn jsx_token(source: str, step: JsxStep) -> str {
     let bytes = std.bytes.of_str(source)

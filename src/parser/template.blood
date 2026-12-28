@@ -3,7 +3,11 @@ namespace lava
 // Only a tag may see an escape that is wrong. The one of a `Type` has types between its texts.
 @repr(u8)
 @derive(Copy, Eq)
-priv enum TemplateUse { Plain, Tagged, Type }
+priv enum TemplateUse {
+    Plain,
+    Tagged,
+    Type,
+}
 
 priv fn parse_template(mut parser: Parser, use: TemplateUse) -> NodeId fails { Error } {
     let start = parser.token.start

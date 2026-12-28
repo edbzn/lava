@@ -16,17 +16,33 @@ pub struct PieceId { priv raw: u32 }
 /// A lookaround assertion: `(?=a)`, `(?!a)`, `(?<=a)` or `(?<!a)`.
 @repr(u8)
 @derive(Copy, Eq, Show, std.Enum)
-pub enum LookKind { Ahead, NotAhead, Behind, NotBehind }
+pub enum LookKind {
+    Ahead,
+    NotAhead,
+    Behind,
+    NotBehind,
+}
 
 /// A character class escape: `\d`, `\D`, `\s`, `\S`, `\w` or `\W`.
 @repr(u8)
 @derive(Copy, Eq, Show, std.Enum)
-pub enum ClassKind { Digit, NotDigit, Space, NotSpace, Word, NotWord }
+pub enum ClassKind {
+    Digit,
+    NotDigit,
+    Space,
+    NotSpace,
+    Word,
+    NotWord,
+}
 
 /// The set operation between the items of a class: `[ab]`, `[a&&b]` or `[a--b]`. The last two need the `v` flag.
 @repr(u8)
 @derive(Copy, Eq, Show, std.Enum)
-pub enum SetOperation { Union, Intersection, Subtraction }
+pub enum SetOperation {
+    Union,
+    Intersection,
+    Subtraction,
+}
 
 /// The flags `i`, `m` and `s` that a group turns on or off, as in `(?i-m:a)`.
 @repr(C)

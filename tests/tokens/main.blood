@@ -1,7 +1,12 @@
 namespace lava.tokens
 
 @derive(Copy, Eq, Show)
-priv enum Step { Next, JsxText, JsxValue, JsxName }
+priv enum Step {
+    Next,
+    JsxText,
+    JsxValue,
+    JsxName,
+}
 
 @derive(Copy, Eq, Show)
 priv struct Expected {

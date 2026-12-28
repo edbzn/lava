@@ -57,7 +57,11 @@ priv fn parse_statement(mut parser: Parser) -> NodeId fails { Error } {
 // Where the grammar has one statement and not a list, and what function it allows there.
 @repr(u8)
 @derive(Copy, Eq)
-priv enum StatementPlace { Loop, If, Label }
+priv enum StatementPlace {
+    Loop,
+    If,
+    Label,
+}
 
 // A declaration other than `var` needs a list of statements.
 priv fn parse_nested(mut parser: Parser, place: StatementPlace) -> NodeId fails { Error } {

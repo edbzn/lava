@@ -3,7 +3,11 @@ namespace lava
 // `Default` is the declaration of `export default`, which needs no name.
 @repr(u8)
 @derive(Copy, Eq)
-priv enum FunctionForm { Declaration, Default, Expression }
+priv enum FunctionForm {
+    Declaration,
+    Default,
+    Expression,
+}
 
 @inline
 priv fn function_kind(is_async: bool, is_generator: bool) -> FunctionKind {

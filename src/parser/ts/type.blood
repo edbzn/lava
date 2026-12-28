@@ -6,7 +6,12 @@ namespace lava
 // What binds tighter comes later. A type may be one of more than one part from `least` on.
 @repr(u8)
 @derive(Copy, Eq)
-priv enum TypePower { Conditional, Union, Intersection, Postfix }
+priv enum TypePower {
+    Conditional,
+    Union,
+    Intersection,
+    Postfix,
+}
 
 @inline
 priv fn parse_type(mut parser: Parser) -> NodeId fails { Error } {

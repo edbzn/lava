@@ -332,12 +332,21 @@ pub fn children(handle: u64, node: u32, mut into: [u32]) -> u64 {
 /// The variant of a `lava.ImportName`.
 @repr(u8)
 @derive(Copy, Eq, Show, std.Enum)
-pub enum ImportKind { Default, Namespace, Source, Name }
+pub enum ImportKind {
+    Default,
+    Namespace,
+    Source,
+    Name,
+}
 
 /// The variant of a `lava.ExportName`.
 @repr(u8)
 @derive(Copy, Eq, Show, std.Enum)
-pub enum ExportKind { Default, Star, Name }
+pub enum ExportKind {
+    Default,
+    Star,
+    Name,
+}
 
 /// `lava.ModuleRequest` with a C layout.
 @repr(C)

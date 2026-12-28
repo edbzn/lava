@@ -2,7 +2,10 @@ namespace lava
 
 @repr(u8)
 @derive(Copy, Eq)
-priv enum EscapePlace { Atom, Class }
+priv enum EscapePlace {
+    Atom,
+    Class,
+}
 
 // At `\`. https://tc39.es/ecma262/#prod-AtomEscape and #prod-ClassEscape, and those of Annex B.
 priv fn parse_escape(mut parser: PatternParser, place: EscapePlace) -> Piece.Data fails { Error } {

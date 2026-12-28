@@ -2,7 +2,11 @@ namespace lava
 
 @repr(u8)
 @derive(Copy, Eq)
-priv enum NameUse { Reference, Binding, Label }
+priv enum NameUse {
+    Reference,
+    Binding,
+    Label,
+}
 
 @inline
 priv fn name_data(word: Token, use: NameUse) -> Node.Data {

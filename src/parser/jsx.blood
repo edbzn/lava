@@ -3,7 +3,10 @@ namespace lava
 // What comes after an element. A child has text after it, which is not made of tokens.
 @repr(u8)
 @derive(Copy, Eq)
-priv enum JsxPlace { Expression, Child }
+priv enum JsxPlace {
+    Expression,
+    Child,
+}
 
 // https://react.github.io/jsx/#prod-JSXElement, at the `<`.
 priv fn parse_jsx_element(mut parser: Parser, place: JsxPlace) -> NodeId fails { Error } {

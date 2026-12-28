@@ -4,7 +4,11 @@ namespace lava
 /// The grammar that the flags of a RegExp select: `Unicode` for `u`, `Sets` for `v`, and `Plain` for neither.
 @repr(u8)
 @derive(Copy, Eq, Show, std.Enum)
-pub enum Pattern.Mode { Plain, Unicode, Sets }
+pub enum Pattern.Mode {
+    Plain,
+    Unicode,
+    Sets,
+}
 
 priv struct NamedUse {
     at: u32,

@@ -18,7 +18,13 @@ pub struct Comment {
 /// `//`, `/* */`, `#!`, `<!--` and `-->`.
 @repr(u8)
 @derive(Copy, Eq, Show, std.Enum)
-pub enum Comment.Kind { Line, Block, Hashbang, HtmlOpen, HtmlClose }
+pub enum Comment.Kind {
+    Line,
+    Block,
+    Hashbang,
+    HtmlOpen,
+    HtmlClose,
+}
 
 @derive(Copy)
 priv struct Trivia {
