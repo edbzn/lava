@@ -10,7 +10,7 @@ priv fn plain(node: lava.Node) -> lava.Node.Data {
 }
 
 // Without the ids, which follow the order of the parser.
-priv fn shape(tree: lava.Tree, id: lava.NodeId) -> str {
+pub fn shape(tree: lava.Tree, id: lava.NodeId) -> str {
     let out = std.bytes.Bytes.new()
     let text = "${plain(tree.node(id))}"
     let parts = text.split("raw: ")

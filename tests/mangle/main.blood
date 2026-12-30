@@ -1,0 +1,153 @@
+namespace lava.mangle
+
+// The symbols of two programs that stand for each other, by the index of each.
+priv struct Pairs {
+    left: Vec<Option<lava.SymbolId>>,
+    right: Vec<Option<lava.SymbolId>>,
+}
+
+// Whether `a` and `b` may stand for each other, as they do from now on.
+priv fn is_pair(mut pairs: Pairs, a: lava.SymbolId, b: lava.SymbolId) -> bool {
+    if pairs.left[a.index()] is .None && pairs.right[b.index()] is .None {
+        pairs.left[a.index()] = .Some(b)
+        pairs.right[b.index()] = .Some(a)
+        return true
+    }
+    pairs.left[a.index()] == .Some(b) && pairs.right[b.index()] == .Some(a)
+}
+
+priv fn text(tree: lava.Tree, id: lava.NodeId) -> str { std.text.from_utf8_lossy(tree.text(id) ?? b"") }
+
+// What of a node stays the same.
+priv fn shape(tree: lava.Tree, id: lava.NodeId) -> str {
+    match tree.node(id).data {
+        .Reference { access, .. } => "reference $access",
+        .Binding { .. } => "binding",
+        .Property { is_computed, .. } => "property $is_computed",
+        .PatternProperty { is_computed, .. } => "pattern property $is_computed",
+        _ => lava.print.shape(tree, id),
+    }
+}
+
+// The scope of each symbol, and the function that it is copied to, have to be those of the other.
+priv fn wrong_symbol(before: lava.Semantics, after: lava.Semantics, pairs: Pairs) -> Option<str> {
+    if before.symbols().len() != after.symbols().len() { return .Some("the number of symbols") }
+    for i in 0..before.symbols().len() {
+        let id: lava.SymbolId = std.arena.Ordinal.of(i)
+        let .Some(other) = pairs.left[i] else { continue }
+        let (a, b) = (before.symbol(id), after.symbol(other))
+        if a.kind != b.kind || a.scope != b.scope { return .Some("symbol $i is another") }
+        let hoisted: Option<lava.SymbolId> = if a.hoisted is .Some(outer) { pairs.left[outer.index()] } else { .None }
+        let is_unseen = a.hoisted is .Some(_) && hoisted is .None
+        let is_same = if is_unseen { b.hoisted is .Some(_) } else { b.hoisted == hoisted }
+        if !is_same { return .Some("symbol $i is hoisted to another") }
+    }
+    .None
+}
+
+// What other files know: the variables of a script, or the exports of a module.
+priv fn seen_names(tree: lava.Tree, found: lava.Semantics, options: lava.Options) -> Vec<str> {
+    let names: Vec<str> = []
+    if options.goal is .Script {
+        for i in 0..found.symbols().len() {
+            let id: lava.SymbolId = std.arena.Ordinal.of(i)
+            if found.symbol(id).scope.index() == 0 { names.push(std.text.from_utf8_lossy(found.name_of(tree, id))) }
+        }
+    }
+    for one in tree.module_record().exports {
+        names.push(match one.name {
+            .Name { id } => text(tree, id),
+            .Default => "default",
+            .Star => "*",
+        })
+    }
+    names
+}
+
+pub fn problem(tree: lava.Tree, before: lava.Semantics, options: lava.Options, is_minified: bool) -> Option<str> {
+    let printed = tree.print_mangled(before, lava.PrintOptions { is_minified })
+    let code = printed.code.view_of()
+    let (again, after) = try {
+        let again = lava.parse(code, options)?
+        let after = lava.analyze(again)?
+        (move again, move after)
+    } catch { error => return .Some("${error.message(code)} at ${error.at}") }
+    let pairs = Pairs {
+        left: Vec.filled(before.symbols().len(), .None),
+        right: Vec.filled(after.symbols().len(), .None),
+    }
+    let left: Vec<lava.NodeId> = [tree.root()]
+    let right: Vec<lava.NodeId> = [again.root()]
+    while left.len() > 0 && left.len() == right.len() {
+        let (x, y) = (left[left.len() - 1], right[right.len() - 1])
+        left.truncate(left.len() - 1)
+        right.truncate(right.len() - 1)
+        let at = tree.node(x).start
+        if shape(tree, x) != shape(again, y) { return .Some("another node at $at") }
+        let (a, b): (Option<lava.SymbolId>, Option<lava.SymbolId>) = match tree.node(x).data {
+            .Binding { .. } => (before.symbol_of(tree, x), after.symbol_of(again, y)),
+            .Reference { .. } => {
+                let (one, two) = (before.reference_of(tree, x), after.reference_of(again, y))
+                let .Some(a) = one else { return .Some("no reference at $at") }
+                let .Some(b) = two else { return .Some("no reference at $at") }
+                let (from, to) = (before.reference(a).symbol, after.reference(b).symbol)
+                if from is .None && text(tree, x) != text(again, y) { return .Some("another global at $at") }
+                (from, to)
+            },
+            _ => (.None, .None),
+        }
+        let is_right = match (a, b) {
+            (.Some(one), .Some(two)) => is_pair(mut pairs, one, two),
+            (.None, .None) => true,
+            _ => false,
+        }
+        if !is_right { return .Some("${text(tree, x)} at $at became another ${text(again, y)}") }
+        tree.children_into(x, mut left)
+        again.children_into(y, mut right)
+    }
+    if left.len() != right.len() { return .Some("the number of children") }
+    if seen_names(tree, before, options) != seen_names(again, after, options) { return .Some("a name that others see") }
+    wrong_symbol(before, after, pairs)
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let count: u64 = 0
+    let refused: u64 = 0
+    let wrong: Vec<str> = []
+    // All in one file, as each write waits for the disk. By line: where the code starts, its length, and its source.
+    let codes = std.bytes.Bytes.new()
+    let listed: Vec<str> = []
+    std.sys.Fs.make_dir_all("target/mangle")?
+    for line in std.sys.Fs.read_text("target/print/list.txt")?.lines() {
+        let parts = line.split(" ")
+        if parts[1] != "JavaScript" { continue }
+        let source = std.sys.Fs.read(parts[2])?
+        let options = lava.trees.options_of(parts[2], parts[0], parts[1])
+        let (tree, found) = try {
+            let tree = lava.parse(source, options)?
+            let found = lava.analyze(tree)?
+            (move tree, move found)
+        } catch {
+            lava.Error { .. } => {
+                refused += 1
+                continue
+            },
+        }
+        count += 1
+        for is_minified in [false, true] {
+            let form = if is_minified { "minified" } else { "pretty" }
+            if problem(tree, found, options, is_minified) is .Some(reason) { wrong.push("$line $form: $reason") }
+        }
+        // For `run.mjs`.
+        if parts[0] == "Script" && parts[2].contains("/test262/test/") {
+            let printed = tree.print_mangled(found, lava.PrintOptions { is_minified: true })
+            listed.push("${codes.len()} ${printed.code.len()} ${parts[2]}")
+            codes.push_bytes(printed.code.view_of())
+        }
+    }
+    std.sys.write_text("target/mangle/wrong.txt", std.text.join(wrong, "\n"))?
+    std.sys.Fs.write("target/mangle/codes.txt", std.bytes.Bytes.into_vec(move codes))?
+    std.sys.write_text("target/mangle/list.txt", std.text.join(listed, "\n"))?
+    std.sys.Stdio.write_out("$count files, $refused with an error, ${wrong.len()} wrong\n")?
+    if wrong.len() > 0 || count == 0 { 1 } else { 0 }
+}

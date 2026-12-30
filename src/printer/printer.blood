@@ -52,12 +52,13 @@ priv struct Printer {
     next_note: u32 = std.u32.MAX,
     licenses: Vec<u32> = [],
     licenses_done: u64 = 0,
+    short: ShortNames,
 }
 
 /// The source text of `tree`. It gives the same tree when parsed again with the same options. Literals and names are
 /// copied from the source, so escapes stay as they are. Parentheses stay too.
 pub fn Tree.print(tree: Tree, options: PrintOptions = PrintOptions {}) -> Printed {
-    let printer = print_program(tree, options, false)
+    let printer = print_program(tree, options, false, ShortNames {})
     let Printer { out, mappings, .. } = move printer
     Printed { code: move out, mappings: move mappings }
 }
@@ -68,18 +69,35 @@ pub fn Tree.print_javascript(
     tree: Tree,
     options: PrintOptions = PrintOptions {},
 ) -> Printed fails { NotErasable } {
-    let printer = print_program(tree, options, true)
+    let printer = print_program(tree, options, true, ShortNames {})
     if printer.refused is .Some(at) { fail NotErasable { at } }
     let Printer { out, mappings, .. } = move printer
     Printed { code: move out, mappings: move mappings }
 }
 
-priv fn print_program(tree: Tree, options: PrintOptions, erases: bool) -> Printer {
+/// Like `Tree.print`, but gives local variables short names. `semantics` must come from this tree. These keep their
+/// names:
+///
+/// - what a module exports by a declaration, and all that a script declares outside functions
+/// - what a direct `eval` or the body of a `with` can see
+/// - the components of JSX
+///
+/// The `name` of functions and classes changes with their variables.
+pub fn Tree.print_mangled(tree: Tree, semantics: Semantics, options: PrintOptions = PrintOptions {}) -> Printed
+    requires tree.dialect == .JavaScript && semantics.links.len() == tree.nodes.len()
+{
+    let printer = print_program(tree, options, false, short_names(tree, semantics))
+    let Printer { out, mappings, .. } = move printer
+    Printed { code: move out, mappings: move mappings }
+}
+
+priv fn print_program(tree: Tree, options: PrintOptions, erases: bool, move short: ShortNames) -> Printer {
     let printer = Printer {
         out: std.bytes.Bytes.with_capacity(tree.source.len()),
         is_minified: options.is_minified,
         has_mappings: options.has_mappings,
         erases,
+        short,
     }
     if options.has_comments { sort_comments(tree, mut printer) }
     print_hashbang(tree, mut printer)
@@ -157,6 +175,19 @@ priv fn put_word(mut p: Printer, text: [u8]) {
 priv fn put_source(tree: Tree, mut p: Printer, id: NodeId) {
     let node = tree.node(id)
     put(mut p, tree.source[node.start.to_u64()..node.end.to_u64()])
+}
+
+@inline
+priv fn is_renamed(p: Printer, id: NodeId) -> bool {
+    p.short.links.len() > 0 && p.short.links[id.index()] != 0
+}
+
+// A variable, where it is declared or used.
+priv fn put_variable(tree: Tree, mut p: Printer, id: NodeId) {
+    if !is_renamed(p, id) { return put_source(tree, mut p, id) }
+    let name = p.short.names[p.short.links[id.index()].to_u64() - 1]
+    let bytes = bytes_of_name(name)
+    put(mut p, bytes[0..length_of(name)])
 }
 
 @inline

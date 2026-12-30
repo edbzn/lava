@@ -1,0 +1,187 @@
+namespace lava
+
+// A slot is a name that is not chosen yet.
+priv struct Slots {
+    // By root, one more than its slot, or 0 if the name stays.
+    of_root: Vec<u32>,
+    // By slot, how often its name is written.
+    counts: Vec<u32> = [],
+}
+
+// A slot that is live in a scope, and the one before it in the same scope.
+@derive(Copy)
+priv struct Live {
+    slot: u32,
+    next: u32,
+}
+
+priv struct Marker {
+    // By scope, the last of its `live`, or `NO_LINK`.
+    last: Vec<u32>,
+    live: Vec<Live> = [],
+    // By scope, the last root that was marked in it.
+    seen: Vec<u32>,
+}
+
+// Gives each root the first slot that is free in its scope. A scope comes after its parent, so all that is live in it
+// and declared outside is known by then, and what is declared further inside has no slot yet.
+priv fn give_slots(mangler: Mangler, semantics: Semantics) -> Slots {
+    let slots = Slots { of_root: Vec.filled(semantics.symbols.len(), 0) }
+    let marker = Marker {
+        last: Vec.filled(semantics.scopes.len(), NO_LINK),
+        seen: Vec.filled(semantics.scopes.len(), NO_LINK),
+    }
+    // By slot, one more than the last scope that found it live.
+    let used: Vec<u32> = []
+    for i in 0..semantics.scopes.len() {
+        let scope = semantics.scopes[i]
+        if scope.symbol_count == 0 { continue }
+        let stamp = i.to_u32() + 1
+        let at = marker.last[i]
+        while at != NO_LINK {
+            let live = marker.live[at.to_u64()]
+            used[live.slot.to_u64()] = stamp
+            at = live.next
+        }
+        let slot: u64 = 0
+        let first = scope.first_symbol.to_u64()
+        for symbol in first..first + scope.symbol_count.to_u64() {
+            if mangler.roots[symbol].to_u64() != symbol || mangler.is_kept[symbol] { continue }
+            while slot < used.len() && used[slot] == stamp { slot += 1 }
+            if slot == used.len() {
+                used.push(0)
+                slots.counts.push(0)
+            }
+            slots.of_root[symbol] = slot.to_u32() + 1
+            slots.counts[slot] += mangler.counts[symbol]
+            mark_live(mut marker, mangler, semantics, symbol, slot.to_u32())
+            slot += 1
+        }
+    }
+    slots
+}
+
+priv fn mark_live(mut marker: Marker, mangler: Mangler, semantics: Semantics, root: u64, slot: u32) {
+    let end = semantics.symbols[root].scope
+    let member = root.to_u32()
+    while member != NO_LINK {
+        let symbol = semantics.symbols[member.to_u64()]
+        mark_up_to(mut marker, semantics, root, slot, symbol.scope, end)
+        let next = symbol.first_reference
+        while next is .Some(id) {
+            let reference = semantics.references[id.index()]
+            mark_up_to(mut marker, semantics, root, slot, reference.scope, end)
+            next = reference.next
+        }
+        member = mangler.members[member.to_u64()]
+    }
+    let at = mangler.first_places[root]
+    while at != NO_LINK {
+        let place = mangler.places[at.to_u64()]
+        mark_up_to(mut marker, semantics, root, slot, place.scope, end)
+        at = place.next
+    }
+}
+
+// Marks all scopes from `from` up to but without `end`, which is the one that is given its slots now.
+@inline
+priv fn mark_up_to(mut marker: Marker, semantics: Semantics, root: u64, slot: u32, from: ScopeId, end: ScopeId) {
+    let id = from
+    while id != end {
+        let at = id.index()
+        // Then those around it are marked too.
+        if marker.seen[at] == root.to_u32() { return }
+        marker.seen[at] = root.to_u32()
+        marker.live.push(Live { slot, next: marker.last[at] })
+        marker.last[at] = (marker.live.len() - 1).to_u32()
+        let .Some(parent) = semantics.scopes[at].parent else { return }
+        id = parent
+    }
+}
+
+// By how often they are in the other words of large programs, which compresses better than the order of the alphabet.
+// The first letter of a name is one of the first 54.
+priv const LETTERS: [u8] = b"etnraoislcudphf_mgvybxSwECkTPMRIANDLOFUBzjVHWGqKJXY$ZQ0213465897"
+
+// The name of each slot. The shortest go to the slots that are written most.
+priv fn name_slots(mangler: Mangler, semantics: Semantics, slots: Slots) -> Vec<u64> {
+    let count = slots.counts.len()
+    let taken = taken_names(mangler, semantics)
+    // The most used first, and of those that are used as often the first slot.
+    let order: Vec<u64> = Vec.with_capacity(count)
+    for slot in 0..count { order.push(((std.u32.MAX - slots.counts[slot]).to_u64() << 32) | slot) }
+    order.sort()
+    let names: Vec<u64> = Vec.filled(count, 0)
+    let number: u64 = 0
+    let first: u64 = 0
+    while first < count {
+        // All names of one length are as good, so there the order of the slots decides. Then most functions start with
+        // the same names, which compresses better.
+        let found: Vec<u64> = [next_name(taken, mut number)]
+        while first + found.len() < count {
+            let before = number
+            let name = next_name(taken, mut number)
+            if length_of(name) != length_of(found[0]) {
+                number = before
+                break
+            }
+            found.push(name)
+        }
+        let same = [key & 0xFFFFFFFF for key in order.view_of()[first..first + found.len()]]
+        same.sort()
+        for i in 0..same.len() { names[same[i]] = found[i] }
+        first += found.len()
+    }
+    names
+}
+
+// The names that stay, and those that are not declared here. Longer ones than a short name can be are left out.
+priv fn taken_names(mangler: Mangler, semantics: Semantics) -> Set<u64> {
+    let taken: Set<u64> = Set.new()
+    let ids: Vec<NameId> = []
+    for reference in semantics.references.view_of() {
+        if reference.symbol is .None { ids.push(reference.name) }
+    }
+    for i in 0..semantics.symbols.len() {
+        if mangler.is_kept[mangler.roots[i].to_u64()] { ids.push(semantics.symbols[i].name) }
+    }
+    for id in ids {
+        let name = semantics.names.all[id.raw.to_u64()]
+        if name.len <= 8 { let _ = taken.insert(name.low) }
+    }
+    taken
+}
+
+@inline
+priv fn length_of(name: u64) -> u64 { 8 - name.leading_zeros() / 8 }
+
+priv fn next_name(taken: Set<u64>, mut number: u64) -> u64 {
+    loop {
+        let name = name_of_number(number)
+        number += 1
+        // Words such as `of` and `async` can be names, but not everywhere.
+        let bytes = bytes_of_name(name)
+        let is_word = kind_of_word(bytes[0..length_of(name)]) != .Identifier
+        if !is_word && !taken.contains(name) { return name }
+    }
+}
+
+// All names of one letter, then all of two, and so on.
+priv fn name_of_number(number: u64) -> u64 {
+    let name = LETTERS[number % 54].to_u64()
+    let rest = number / 54
+    let shift: u64 = 8
+    while rest > 0 {
+        rest -= 1
+        name |= LETTERS[rest % 64].to_u64() << shift
+        rest /= 64
+        shift += 8
+    }
+    name
+}
+
+priv fn bytes_of_name(name: u64) -> [u8; 8] {
+    let bytes = [0u8; 8]
+    for i in 0..8 { bytes[i] = ((name >> (8 * i)) & 0xFF).to_u8() }
+    bytes
+}

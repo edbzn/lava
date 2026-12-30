@@ -1,0 +1,231 @@
+/// Short names for the variables of a program. A variable is live in the scope that declares it, in each scope that
+/// uses it, and in all between. Two that are never live in one scope can share a name.
+namespace lava
+
+// The short name of each node that gets one.
+priv struct ShortNames {
+    // By node, one more than the index into `names`, or 0. Empty if all names stay.
+    links: Vec<u32> = [],
+    // Up to 8 letters, the first in the lowest byte, with zeros after the last.
+    names: Vec<u64> = [],
+}
+
+// A scope where a symbol is live, though no reference says so.
+@derive(Copy)
+priv struct LivePlace {
+    scope: ScopeId,
+    next: u32,
+}
+
+// Symbols that must have the same name form a group, as the two symbols of a class declaration do. Its outermost symbol
+// is the root, and stands for all of them in the lists below.
+priv struct Mangler {
+    // By symbol.
+    roots: Vec<u32>,
+    // By symbol, the next one of the group, or `NO_LINK`. The root is the first.
+    members: Vec<u32>,
+    // By root, whether the name has to stay.
+    is_kept: Vec<bool>,
+    // By root, how often the name is written.
+    counts: Vec<u32>,
+    // By root, the first of its `places`, or `NO_LINK`.
+    first_places: Vec<u32>,
+    places: Vec<LivePlace> = [],
+    bindings: Vec<NodeId> = [],
+}
+
+// A scope that is open in the walk, and the start of the code that belongs to it.
+@derive(Copy)
+priv struct Opened {
+    scope: ScopeId,
+    start: u32,
+}
+
+priv fn short_names(tree: Tree, semantics: Semantics) -> ShortNames {
+    let mangler = group_symbols(semantics)
+    keep_names(mut mangler, tree, semantics)
+    walk_bindings(mut mangler, tree, semantics)
+    join_bodies(mut mangler, tree, semantics)
+    for reference in semantics.references.view_of() {
+        if reference.symbol is .Some(id) { mangler.counts[mangler.roots[id.index()].to_u64()] += 1 }
+    }
+    let slots = give_slots(mangler, semantics)
+    let names = name_slots(mangler, semantics, slots)
+    let links: Vec<u32> = Vec.filled(tree.nodes.len(), 0)
+    for reference in semantics.references.view_of() {
+        if reference.symbol is .Some(id) {
+            links[reference.node.index()] = slots.of_root[mangler.roots[id.index()].to_u64()]
+        }
+    }
+    for node in mangler.bindings.view_of() {
+        links[node.index()] = slots.of_root[mangler.roots[semantics.links[node.index()].to_u64()].to_u64()]
+    }
+    ShortNames { links, names }
+}
+
+priv fn group_symbols(semantics: Semantics) -> Mangler {
+    let count = semantics.symbols.len()
+    let mangler = Mangler {
+        roots: Vec.with_capacity(count),
+        members: Vec.filled(count, NO_LINK),
+        is_kept: Vec.filled(count, false),
+        counts: Vec.filled(count, 0),
+        first_places: Vec.filled(count, NO_LINK),
+    }
+    for i in 0..count {
+        let symbol = semantics.symbols[i]
+        let root = i.to_u32()
+        if symbol.hoisted is .Some(outer) { root = outer.index().to_u32() }
+        // The node of a class declaration leads to the symbol around the class.
+        if symbol.kind == .ClassName && symbol.declaration is .Some(node) { root = semantics.links[node.index()] }
+        mangler.roots.push(root)
+        if root.to_u64() != i {
+            mangler.members[i] = mangler.members[root.to_u64()]
+            mangler.members[root.to_u64()] = i.to_u32()
+        }
+    }
+    mangler
+}
+
+@inline
+priv fn keep(mut mangler: Mangler, symbol: u64) { mangler.is_kept[mangler.roots[symbol].to_u64()] = true }
+
+priv fn keep_all_of(mut mangler: Mangler, scope: Scope) {
+    let first = scope.first_symbol.to_u64()
+    for i in first..first + scope.symbol_count.to_u64() { keep(mut mangler, i) }
+}
+
+priv fn keep_named(mut mangler: Mangler, semantics: Semantics, id: ScopeId, name: NameId) -> bool {
+    let scope = semantics.scopes[id.index()]
+    let first = scope.first_symbol.to_u64()
+    let has_kept = false
+    for i in first..first + scope.symbol_count.to_u64() {
+        if semantics.symbols[i].name == name {
+            keep(mut mangler, i)
+            has_kept = true
+        }
+    }
+    has_kept
+}
+
+priv fn keep_names(mut mangler: Mangler, tree: Tree, semantics: Semantics) {
+    // Other scripts see what a script declares.
+    if data_of(tree, tree.root()) is .Program { goal: .Script, .. } { keep_all_of(mut mangler, semantics.scopes[0]) }
+    for scope in semantics.scopes.view_of() {
+        if scope.has_direct_eval { keep_all_of(mut mangler, scope) }
+    }
+    for i in 0..semantics.symbols.len() {
+        let symbol = semantics.symbols[i]
+        // `var arguments` is the object of the function, and `{ __proto__: a }` is not `{ __proto__ }`.
+        let is_special = symbol.name == ARGUMENTS || symbol.name == EVAL
+            || text_of_name(semantics.names, tree.source, symbol.name) == b"__proto__"
+        if is_special || symbol.declaration is .None { keep(mut mangler, i) }
+        if symbol.is_plain_function && symbol.hoisted is .None { keep_unhoisted(mut mangler, semantics, i) }
+    }
+}
+
+// https://tc39.es/ecma262/#sec-block-level-function-declarations-web-legacy-compatibility-semantics: a name around the
+// block keeps the function in it. With other names it could become a `var`.
+@cold
+priv fn keep_unhoisted(mut mangler: Mangler, semantics: Semantics, symbol: u64) {
+    let Symbol { scope: id, name, .. } = semantics.symbols[symbol]
+    if semantics.scopes[id.index()].is_strict { return }
+    let around: Option<ScopeId> = .Some(id)
+    while around is .Some(open) {
+        let _ = keep_named(mut mangler, semantics, open, name)
+        let scope = semantics.scopes[open.index()]
+        if takes_variables(scope.kind) && scope.kind != .FunctionBody { return }
+        around = scope.parent
+    }
+}
+
+priv fn add_place(mut mangler: Mangler, symbol: u64, scope: ScopeId) {
+    let root = mangler.roots[symbol].to_u64()
+    mangler.places.push(LivePlace { scope, next: mangler.first_places[root] })
+    mangler.first_places[root] = (mangler.places.len() - 1).to_u32()
+}
+
+// Visits the nodes in the order of `bind_nodes`, to know the scope around each.
+priv fn walk_bindings(mut mangler: Mangler, tree: Tree, semantics: Semantics) {
+    let nodes = tree.nodes()
+    let open: Vec<Opened> = [Opened { scope: std.arena.Ordinal.of(0), start: 0 }]
+    let next: u64 = 1
+    let exported_from = std.u32.MAX
+    let index = nodes.len()
+    while index > 0 {
+        index -= 1
+        let node = nodes[index]
+        while node.start < open[open.len() - 1].start { open.truncate(open.len() - 1) }
+        while next < semantics.scopes.len() && semantics.scopes[next].node.index() == index {
+            open.push(Opened { scope: std.arena.Ordinal.of(next), start: start_inside(tree, node) })
+            next += 1
+        }
+        match node.data {
+            .Binding { .. } => {
+                let symbol = semantics.links[index].to_u64()
+                mangler.counts[mangler.roots[symbol].to_u64()] += 1
+                mangler.bindings.push(node_id(index))
+                let scope = open[open.len() - 1].scope
+                if scope != semantics.symbols[symbol].scope { pass_scopes(mut mangler, semantics, symbol, scope) }
+                let is_exported = node.start >= exported_from && semantics.symbols[symbol].scope.index() == 0
+                if is_exported { keep(mut mangler, symbol) }
+            },
+            .ExportDeclaration { .. } => exported_from = node.start,
+            // Any name in it may be a property of the object.
+            .With { .. } => {
+                let around: Option<ScopeId> = .Some(open[open.len() - 1].scope)
+                while around is .Some(id) {
+                    keep_all_of(mut mangler, semantics.scopes[id.index()])
+                    around = semantics.scopes[id.index()].parent
+                }
+            },
+            // In lower case it would be the name of an element.
+            .JsxOpening { name, .. } => if semantics.reference_of(tree, name) is .Some(id) {
+                if semantics.reference(id).symbol is .Some(symbol) { keep(mut mangler, symbol.index()) }
+            },
+            _ => (),
+        }
+    }
+}
+
+// Where the code starts that sees the names of a scope, as `bind_nodes` opens it.
+priv fn start_inside(tree: Tree, node: Node) -> u32 {
+    match node.data {
+        .FunctionDeclaration { signature, .. } => start_of(tree, signature),
+        .Field { value: .Some(value), .. } => start_of(tree, value),
+        .Switch { cases, .. } => start_of(tree, tree.list(cases)[0]),
+        _ => node.start,
+    }
+}
+
+// A `var` can not pass through a scope that declares its name. Only the name of a `catch` may be repeated, and then the
+// `var` writes to that one: https://tc39.es/ecma262/#sec-variablestatements-in-catch-blocks
+priv fn pass_scopes(mut mangler: Mangler, semantics: Semantics, symbol: u64, from: ScopeId) {
+    add_place(mut mangler, symbol, from)
+    let Symbol { scope: end, name, .. } = semantics.symbols[symbol]
+    let id = from
+    while id != end {
+        let scope = semantics.scopes[id.index()]
+        if scope.kind == .Catch && keep_named(mut mangler, semantics, id, name) { keep(mut mangler, symbol) }
+        let .Some(parent) = scope.parent else { return }
+        id = parent
+    }
+}
+
+// The body of a function or a `catch` can not declare the names of the parameters again, even those that it never uses.
+// A `var` can, and starts with the value of the parameter.
+priv fn join_bodies(mut mangler: Mangler, tree: Tree, semantics: Semantics) {
+    for i in 1..semantics.scopes.len() {
+        let scope = semantics.scopes[i]
+        let .Some(parent) = scope.parent else { continue }
+        let outer = semantics.scopes[parent.index()]
+        let is_catch = outer.kind == .Catch && data_of(tree, outer.node) is .Catch { body, .. } && body == scope.node
+        if scope.kind != .FunctionBody && !is_catch { continue }
+        let first = outer.first_symbol.to_u64()
+        for symbol in first..first + outer.symbol_count.to_u64() {
+            add_place(mut mangler, symbol, std.arena.Ordinal.of(i))
+            let name = semantics.symbols[symbol].name
+            if keep_named(mut mangler, semantics, std.arena.Ordinal.of(i), name) { keep(mut mangler, symbol) }
+        }
+    }
+}

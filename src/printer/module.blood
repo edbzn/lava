@@ -172,7 +172,7 @@ priv fn print_specifiers(tree: Tree, mut p: Printer, specifiers: ListId) {
         space(mut p)
         if is_type { put_word(mut p, "type") }
         print_node(tree, mut p, from)
-        if is_same_text(tree, from, to) { continue }
+        if is_same_name(tree, p, from, to) { continue }
         space(mut p)
         put(mut p, "as")
         print_operand(tree, mut p, to)
@@ -181,7 +181,9 @@ priv fn print_specifiers(tree: Tree, mut p: Printer, specifiers: ListId) {
     put(mut p, "}")
 }
 
-priv fn is_same_text(tree: Tree, a: NodeId, b: NodeId) -> bool {
+// Whether both are printed as the same name.
+priv fn is_same_name(tree: Tree, p: Printer, a: NodeId, b: NodeId) -> bool {
+    if is_renamed(p, a) || is_renamed(p, b) { return false }
     let (x, y) = (tree.node(a), tree.node(b))
     tree.source[x.start.to_u64()..x.end.to_u64()] == tree.source[y.start.to_u64()..y.end.to_u64()]
 }

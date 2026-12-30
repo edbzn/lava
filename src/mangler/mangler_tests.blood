@@ -1,0 +1,150 @@
+namespace lava
+
+priv fn mangled(source: str, options: Options = Options {}) -> str {
+    let printed = try {
+        let tree = parse(std.bytes.of_str(source), options)?
+        let found = analyze(tree)?
+        tree.print_mangled(found, PrintOptions { is_minified: true })
+    } catch { error => return "${error.kind}" }
+    text_of_print(printed)
+}
+
+priv fn wrong_names(cases: [(str, str)], options: Options = Options {}) -> str {
+    let wrong = ["$from: ${mangled(from, options)}" for (from, to) in cases if mangled(from, options) != to]
+    std.text.join(wrong, "\n")
+}
+
+test "local variables get short names" {
+    let cases: Vec<(str, str)> = [
+        ("function f(first, second) { return first + second }", "function f(e,t){return e+t}"),
+        ("(one, two) => { let three = one; two(three) }", "(e,t)=>{let n=e;t(n)};"),
+        ("(one => two => one(two))", "(e=>t=>e(t));"),
+        // The inner one can use the name again.
+        ("(one => two => two)", "(e=>e=>e);"),
+        ("(one) => { { let two; two } { let three; three } one }", "e=>{{let e;e}{let e;e}e};"),
+        ("(function name() { name() })", "(function e(){e()});"),
+        ("(class Name { a = Name })", "(class e{a=e});"),
+        ("(one) => one.one", "e=>e.one;"),
+        ("(one) => { one: for (;;) break one }", "e=>{one:for(;;)break one};"),
+        ("(\\u0061bc) => abc", "e=>e;"),
+        ("() => { try { } catch (error) { error } }", "()=>{try{}catch(e){e}};"),
+    ]
+    assert wrong_names(cases) == ""
+}
+
+test "a short name is no name that is used already" {
+    let cases: Vec<(str, str)> = [
+        ("(one) => e(one)", "t=>e(t);"),
+        ("(one) => { with_ = e; one }", "t=>{with_=e;t};"),
+        ("let e; (one) => one", "let e;t=>t;"),
+    ]
+    assert wrong_names(cases) == ""
+    // 54 names of one letter, then those of two, without `do`, `if`, `in`, `as`, `is` and `of`.
+    let names = ["v$i" for i in 0..4000]
+    let code = mangled("() => { let ${std.text.join(names, ", ")} }")
+    let list = code.replace("()=>{let ", "").replace("};", "").split(",")
+    let known: Set<str> = Set.new()
+    for name in list {
+        assert known.insert(name.clone())
+        assert name.len() <= 2 || known.len() > 54 * 64
+        assert kind_of_word(std.bytes.of_str(name)) == .Identifier
+    }
+    assert known.len() == 4000
+    let _ = parse(std.bytes.of_str(code))?
+}
+
+test "a shorthand gets its key back" {
+    let cases: Vec<(str, str)> = [
+        ("(one) => ({ one })", "e=>({one:e});"),
+        ("({ one, two = one, three: four }) => four", "({one:e,two:t=e,three:n})=>n;"),
+        ("(one) => { ({ one, one = 1 } = b) }", "e=>{({one:e,one:e=1}=b)};"),
+        ("({ one })", "({one});"),
+        // With a `:` it would set the prototype.
+        ("(__proto__) => ({ __proto__ })", "__proto__=>({__proto__});"),
+    ]
+    assert wrong_names(cases) == ""
+}
+
+test "what others can see keeps its name" {
+    let script: Vec<(str, str)> = [
+        ("let one; var two; function three() { } class Four { }", "let one;var two;function three(){}class Four{}"),
+        ("{ let one; function two() { } }", "{let e;function two(){}}"),
+        ("(one) => { eval('one') }", "one=>{eval('one')};"),
+        ("(one) => { (two) => { eval('one') }; (three) => three }", "one=>{two=>{eval('one')};e=>e};"),
+        ("(one) => { (0, eval)('one') }", "e=>{(0,eval)('one')};"),
+        ("(one, two) => { with (one) { two; (three) => three } }", "(one,two)=>{with(one){two;e=>e}};"),
+        ("function f() { var arguments; return arguments }", "function f(){var arguments;return arguments}"),
+    ]
+    assert wrong_names(script) == ""
+    let module: Vec<(str, str)> = [
+        ("let one; one", "let e;e;"),
+        ("export let one = 1, { two, a: [three] } = one", "export let one=1,{two,a:[three]}=one;"),
+        ("export function one(two) { }", "export function one(e){}"),
+        ("export default function one() { one }", "export default function e(){e}"),
+        ("let one, two; export { one, two as three }", "let e,t;export{e as one,t as three};"),
+        ("export { one } from 'two'", "export{one}from'two';"),
+        ("import one, { two, three as four } from 'a'; one, two, four", "import e,{two as t,three as n}from'a';e,t,n;"),
+        ("import * as one from 'two'; one.three", "import*as e from'two';e.three;"),
+        ("export let one = () => { let two; two }", "export let one=()=>{let e;e};"),
+    ]
+    assert wrong_names(module, Options { goal: .Module }) == ""
+}
+
+test "the parameters of a function body keep their names" {
+    let tree = parse(b"let one = require('a'); exports.b = one", Options { goal: .FunctionBody })?
+    let found = analyze(tree, .Some(["exports", "require"]))?
+    let printed = tree.print_mangled(found, PrintOptions { is_minified: true })
+    assert text_of_print(printed) == "let e=require('a');exports.b=e;"
+}
+
+test "a component keeps its name" {
+    let cases: Vec<(str, str)> = [
+        ("(One, Two, three) => <One a={three}><Two.b/></One>", "(One,e,t)=><One a={t}><e.b/></One>;"),
+        ("(one) => <one/>", "e=><one/>;"),
+    ]
+    assert wrong_names(cases, Options { has_jsx: true }) == ""
+}
+
+test "both symbols of one declaration get one name" {
+    let cases: Vec<(str, str)> = [
+        ("() => { class One { a = One } One }", "()=>{class e{a=e}e};"),
+        ("() => { { function one() { } } one }", "()=>{{function e(){}}e};"),
+        ("() => { { function one() { } } { function one() { } } one }", "()=>{{function e(){}}{function e(){}}e};"),
+        ("(function (one, one) { one })", "(function(e,e){e});"),
+        ("() => { var one; var one; one }", "()=>{var e;var e;e};"),
+    ]
+    assert wrong_names(cases) == ""
+}
+
+test "names that may not meet" {
+    let cases: Vec<(str, str)> = [
+        // `let e` in the block would refuse `var e`.
+        ("() => { { let one; { var two } } }", "()=>{{let t;{var e}}};"),
+        ("() => { try { } catch ([one]) { var two } }", "()=>{try{}catch([t]){var e}};"),
+        // Here `var e` would write to the `e` of the `catch`.
+        ("() => { try { } catch (one) { var two = 1; one } }", "()=>{try{}catch(t){var e=1;t}};"),
+        ("() => { try { } catch (one) { let two } }", "()=>{try{}catch(e){let t}};"),
+        ("(one = 1) => { let two }", "(e=1)=>{let t};"),
+        ("(one = 1) => { var two; two }", "(e=1)=>{var t;t};"),
+        // The outer name is used in the inner scope before the inner one is declared.
+        ("(one) => { for (let two of one) two }", "e=>{for(let t of e)t};"),
+        ("(one) => { class Two extends one { } }", "e=>{class t extends e{}};"),
+    ]
+    assert wrong_names(cases) == ""
+}
+
+test "names that have to stay the same" {
+    let cases: Vec<(str, str)> = [
+        // The `var` writes to the name of the `catch`.
+        ("() => { try { } catch (one) { var one = 1; one } }", "()=>{try{}catch(one){var one=1;one}};"),
+        // The `var` starts with the value of the parameter.
+        ("(one = 1) => { var one; one }", "(one=1)=>{var one;one};"),
+        // With another name the function would become a `var` of the function around it.
+        ("(one) => { { function one() { } } one }", "one=>{{function one(){}}one};"),
+        ("(one = 1) => { { function one() { } } one }", "(one=1)=>{{function one(){}}one};"),
+        ("() => { let one; { function one() { } } one }", "()=>{let one;{function one(){}}one};"),
+        ("() => { { let one; { function one() { } } } }", "()=>{{let one;{function one(){}}}};"),
+        ("(one) => { 'use strict'; { function one() { } } one }", "e=>{'use strict';{function e(){}}e};"),
+    ]
+    assert wrong_names(cases) == ""
+}

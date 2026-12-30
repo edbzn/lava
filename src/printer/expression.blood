@@ -127,7 +127,8 @@ priv fn print_typed_rest(tree: Tree, mut p: Printer, id: NodeId) {
 // A node without a first part.
 priv fn print_first(tree: Tree, mut p: Printer, id: NodeId) {
     match data_of(tree, id) {
-        .Reference { .. } | .Binding { .. } | .Name { .. } | .PrivateName { .. } | .Label { .. } | .String { .. }
+        .Reference { .. } | .Binding { .. } => put_variable(tree, mut p, id),
+        .Name { .. } | .PrivateName { .. } | .Label { .. } | .String { .. }
         | .This | .Super | .Null | .True | .False | .BigInt | .TemplateElement { .. } | .TypeName { .. }
         | .KeywordType { .. } | .JsxName | .JsxText { .. } | .JsxString { .. } | .Skipped =>
             put_source(tree, mut p, id),
@@ -151,7 +152,7 @@ priv fn print_first(tree: Tree, mut p: Printer, id: NodeId) {
         },
         .Property { key, value, is_computed, is_shorthand }
         | .PatternProperty { key, value, is_computed, is_shorthand } => {
-            if !is_shorthand {
+            if !is_shorthand || is_renamed(p, variable_of(tree, value)) {
                 print_key(tree, mut p, key, is_computed)
                 put(mut p, ":")
                 space(mut p)
@@ -216,6 +217,12 @@ priv fn print_first(tree: Tree, mut p: Printer, id: NodeId) {
         | .JsxAttribute { .. } | .JsxOpening { .. } => print_jsx(tree, mut p, id),
         _ => print_type(tree, mut p, id),
     }
+}
+
+// The `a` of a shorthand `{ a }` or `{ a = 1 }`.
+@inline
+priv fn variable_of(tree: Tree, value: NodeId) -> NodeId {
+    if data_of(tree, value) is .Default { target, .. } { target } else { value }
 }
 
 // After a word such as `await`.
