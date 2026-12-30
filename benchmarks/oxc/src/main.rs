@@ -1,43 +1,72 @@
+//! Times one step of oxc on one file: `lava-bench-oxc STEP FILE`. One step for each process, as in the programs of lava:
+//! the caches that another step leaves behind made parsing up to 60% slower.
 use oxc_allocator::Allocator;
+use oxc_codegen::{Codegen, CodegenOptions, CommentOptions};
+use oxc_mangler::Mangler;
+use oxc_minifier::{Minifier, MinifierOptions};
 use oxc_parser::{ParseOptions, Parser};
 use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
 use std::{hint::black_box, path::Path, time::Instant};
-unsafe extern "C" { fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32; fn getpid() -> i32; }
-fn now() -> (Instant, u64) { let mut raw = [0u64; 64]; unsafe { proc_pid_rusage(getpid(), 4, raw.as_mut_ptr()) }; (Instant::now(), raw[32]) }
+
+#[global_allocator]
+static ALLOCATOR: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
+
 fn main() {
-    let path = std::env::args().nth(1).unwrap();
+    let [step, path] = [1, 2].map(|i| std::env::args().nth(i).expect("STEP FILE"));
     let text = std::fs::read_to_string(&path).unwrap();
     let kind = SourceType::from_path(Path::new(&path)).unwrap();
-    let is_js = kind.is_javascript();
-    let kind = if path.contains(".module.js") { SourceType::mjs() } else if is_js { SourceType::script() } else { kind };
-    let mut steps: [Vec<(u128, u64)>; 4] = Default::default();
-    let options = |hashes| ParseOptions { parse_regular_expression: true, enable_ident_hashes: hashes, ..ParseOptions::default() };
+    let kind = match kind.is_javascript() {
+        true if path.contains(".module.js") => SourceType::mjs(),
+        true => SourceType::script(),
+        false => kind,
+    };
+    // Parsing is faster without the hashes of names, which only scopes need.
+    let options = ParseOptions {
+        parse_regular_expression: true,
+        enable_ident_hashes: step != "parse",
+        ..ParseOptions::default()
+    };
+    // The comments that lava keeps too: licenses, and those for tools.
+    let comments = CommentOptions { normal: false, jsdoc: false, ..CommentOptions::default() };
+    let mut times = vec![];
+    let mut size = 0;
+    // What a step makes is freed after its clock stops.
     for _ in 0..21 {
         let allocator = Allocator::default();
-        let a = now();
-        let parsed = Parser::new(&allocator, &text, kind).with_options(options(false)).parse();
-        let b = now();
+        let start = Instant::now();
+        let mut parsed = Parser::new(&allocator, &text, kind).with_options(options).parse();
+        let (scoping, privates) = match step.as_str() {
+            "parse" => {
+                times.push(start.elapsed());
+                assert!(black_box(&parsed).diagnostics.is_empty());
+                continue;
+            }
+            "both" => {
+                let semantic = SemanticBuilder::new().with_check_syntax_error(true).build(&parsed.program);
+                times.push(start.elapsed());
+                assert!(black_box(&semantic).diagnostics.is_empty() && parsed.diagnostics.is_empty());
+                continue;
+            }
+            "mangle" => {
+                let names = Mangler::new().build(&parsed.program);
+                (Some(names.scoping), Some(names.class_private_mappings))
+            }
+            "minify" => {
+                let names = Minifier::new(MinifierOptions::default()).minify(&allocator, &mut parsed.program);
+                (names.scoping, names.class_private_mappings)
+            }
+            _ => panic!("no step {step}"),
+        };
+        let code = Codegen::new()
+            .with_options(CodegenOptions { minify: true, comments: comments.clone(), ..CodegenOptions::default() })
+            .with_scoping(scoping)
+            .with_private_member_mappings(privates)
+            .build(&parsed.program);
+        times.push(start.elapsed());
         assert!(parsed.diagnostics.is_empty());
-        steps[0].push(((b.0 - a.0).as_micros(), b.1 - a.1));
-        drop(parsed);
-        let allocator = Allocator::default();
-        let a = now();
-        let parsed = Parser::new(&allocator, &text, kind).with_options(options(true)).parse();
-        let b = now();
-        steps[1].push(((b.0 - a.0).as_micros(), b.1 - a.1));
-        if !is_js { continue }
-        let c = now();
-        let semantic = SemanticBuilder::new().with_check_syntax_error(true).build(&parsed.program);
-        let d = now();
-        assert!(semantic.diagnostics.is_empty(), "{:?}", semantic.diagnostics.first());
-        black_box(&semantic);
-        steps[2].push(((d.0 - c.0).as_micros(), d.1 - c.1));
-        steps[3].push(((b.0 - a.0 + (d.0 - c.0)).as_micros(), b.1 - a.1 + d.1 - c.1));
+        size = black_box(&code).code.len();
     }
-    for (name, mut v) in ["parse-nohash", "parse", "scopes", "both"].iter().zip(steps) {
-        if v.is_empty() { continue }
-        let cycles = v.iter().map(|x| x.1).min().unwrap();
-        v.sort(); println!("{name} {} {cycles}", v[v.len() / 2].0);
-    }
+    times.sort();
+    println!("{step} {} {size}", times[times.len() / 2].as_micros());
 }

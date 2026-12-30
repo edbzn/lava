@@ -1,0 +1,22 @@
+namespace lava.race.mangler
+
+// The time from source to code with short names and without white space. Prints the size of the code too.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, lava.Error } {
+    let path = std.os.args()[0]
+    let source = std.sys.Fs.read(path)?
+    let options = lava.race.options_of(path)
+    let line = lava.race.time("mangle", { => mangle(source, options)? }, { found => found.2.code.len() })?
+    std.sys.Stdio.write_out(line)?
+    0
+}
+
+@inline(always)
+priv fn mangle(
+    source: [u8],
+    options: lava.Options,
+) -> (lava.Tree, lava.Semantics, lava.Printed) fails { lava.Error } {
+    let tree = lava.parse(source, options)?
+    let found = lava.analyze(tree)?
+    let printed = tree.print_mangled(found, lava.PrintOptions { is_minified: true })
+    (move tree, move found, move printed)
+}

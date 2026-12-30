@@ -3,10 +3,15 @@ name = "lava-bench-oxc"
 version = "0.1.0"
 edition = "2024"
 [dependencies]
-oxc_allocator = "=0.162.0"
-oxc_parser = "=0.162.0"
-oxc_semantic = "=0.162.0"
-oxc_span = "=0.162.0"
+# The allocator that the npm packages of oxc use. With that of glibc it is 7 to 10% slower on average.
+mimalloc-safe = { version = "=0.2.0", features = ["skip_collect_on_exit"] }
+oxc_allocator = "=0.165.1"
+oxc_codegen = "=0.165.1"
+oxc_mangler = "=0.165.1"
+oxc_minifier = "=0.165.1"
+oxc_parser = "=0.165.1"
+oxc_semantic = "=0.165.1"
+oxc_span = "=0.165.1"
 [profile.release]
 lto = "fat"
 codegen-units = 1
