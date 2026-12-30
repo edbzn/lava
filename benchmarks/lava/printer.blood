@@ -1,0 +1,19 @@
+namespace lava.race.printer
+
+// The time to parse, and to print the tree in each form.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, lava.Error } {
+    let path = std.os.args()[0]
+    let source = std.sys.Fs.read(path)?
+    let options = lava.race.options_of(path)
+    let tree = lava.parse(source, options)?
+    let forms: [(str, lava.PrintOptions); 3] = [
+        ("print", lava.PrintOptions {}),
+        ("print-minified", lava.PrintOptions { is_minified: true }),
+        ("print-mapped", lava.PrintOptions { is_minified: true, has_mappings: true }),
+    ]
+    for (step, form) in forms {
+        let line = lava.race.time(step, { => tree.print(form) }, { printed => printed.code.len() })
+        std.sys.Stdio.write_out(line)?
+    }
+    0
+}

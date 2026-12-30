@@ -1,0 +1,362 @@
+namespace lava
+
+priv fn refuse_erasing(tree: Tree, mut p: Printer, id: NodeId) {
+    if p.erases && p.refused is .None { p.refused = .Some(start_of(tree, id)) }
+}
+
+// Whether nothing is left of a statement without its types.
+priv fn is_erased(tree: Tree, id: NodeId) -> bool {
+    match data_of(tree, id) {
+        .Interface { .. } | .TypeAlias { .. } | .FunctionOverload { .. } | .ExportNamespace { .. } => true,
+        .Modified { modifiers, .. } => modifiers.is_declare,
+        .Namespace { body, .. } => holds_only_types(tree, body),
+        .ImportEquals { is_type, .. }
+        | .Import { is_type, .. }
+        | .ExportNames { is_type, .. }
+        | .ExportAll { is_type, .. } => is_type,
+        .ExportDeclaration { declaration: inner } | .ExportDefault { value: inner } | .Decorated { item: inner, .. } =>
+            is_erased(tree, inner),
+        _ => false,
+    }
+}
+
+priv fn holds_only_types(tree: Tree, body: Option<NodeId>) -> bool {
+    let .Some(id) = body else { return true }
+    let .ModuleBlock { body: list } = data_of(tree, id) else { return false }
+    tree.list(list).all({ item => is_only_type(tree, item) })
+}
+
+// Even a `declare let a` in a namespace makes TypeScript create an object for it.
+priv fn is_only_type(tree: Tree, id: NodeId) -> bool {
+    match data_of(tree, id) {
+        .Interface { .. } | .TypeAlias { .. } => true,
+        .Namespace { body, .. } => holds_only_types(tree, body),
+        .ExportDeclaration { declaration } => is_only_type(tree, declaration),
+        .Modified { item, .. } => data_of(tree, item) is .Namespace { .. },
+        _ => false,
+    }
+}
+
+priv fn print_annotation(tree: Tree, mut p: Printer, annotation: Option<NodeId>, mark: Mark) {
+    if p.erases { return }
+    match mark {
+        .None => (),
+        .Optional => put(mut p, "?"),
+        .Definite => put(mut p, "!"),
+    }
+    if annotation is .Some(type) {
+        put(mut p, ":")
+        print_operand(tree, mut p, type)
+    }
+}
+
+priv fn print_type_arguments(tree: Tree, mut p: Printer, arguments: ListId) {
+    if tree.list(arguments).len() == 0 { return }
+    put(mut p, "<")
+    print_list(tree, mut p, arguments)
+    put(mut p, ">")
+}
+
+// Types and the parts of declarations. A type that starts with another one is in `print_typed_rest`.
+priv fn print_type(tree: Tree, mut p: Printer, id: NodeId) {
+    match data_of(tree, id) {
+        .Typed { target, annotation, mark } => {
+            print_node(tree, mut p, target)
+            print_annotation(tree, mut p, annotation, mark)
+        },
+        // Of a parameter or type parameter. Those of members are in `print_member`.
+        .Modified { item, modifiers } => {
+            refuse_erasing(tree, mut p, id)
+            print_first_modifiers(mut p, modifiers, false)
+            if modifiers.is_const { put_word(mut p, "const") }
+            if modifiers.is_in { put_word(mut p, "in") }
+            if modifiers.is_out { put_word(mut p, "out") }
+            print_node(tree, mut p, item)
+        },
+        .ThisParameter { annotation } => {
+            put(mut p, "this")
+            print_annotation(tree, mut p, annotation, .None)
+        },
+        .TypeParameters { .. } => print_generics(tree, mut p, id, false),
+        .TypeParameter { name, constraint, default } => {
+            print_node(tree, mut p, name)
+            if constraint is .Some(type) {
+                space(mut p)
+                put(mut p, "extends")
+                print_operand(tree, mut p, type)
+            }
+            if default is .Some(type) {
+                put_spaced(mut p, "=")
+                print_node(tree, mut p, type)
+            }
+        },
+        .Implements { types } => {
+            put(mut p, "implements")
+            space(mut p)
+            print_list(tree, mut p, types)
+        },
+        .ExternalModule { source } => {
+            put(mut p, "require(")
+            print_node(tree, mut p, source)
+            put(mut p, ")")
+        },
+        .ParenthesizedType { type } => {
+            put(mut p, "(")
+            print_node(tree, mut p, type)
+            put(mut p, ")")
+        },
+        .UnionType { types } => print_joined(tree, mut p, types, "|"),
+        .IntersectionType { types } => print_joined(tree, mut p, types, "&"),
+        .TupleType { elements } => {
+            put(mut p, "[")
+            print_list(tree, mut p, elements)
+            put(mut p, "]")
+        },
+        .TupleMember { name, type, is_optional } => {
+            print_node(tree, mut p, name)
+            print_annotation(tree, mut p, .Some(type), if is_optional { .Optional } else { .None })
+        },
+        .OptionalType { type } => {
+            print_node(tree, mut p, type)
+            put(mut p, "?")
+        },
+        .RestType { type } => {
+            put(mut p, "...")
+            print_node(tree, mut p, type)
+        },
+        .ConditionalType { condition, consequent, alternate } => {
+            print_node(tree, mut p, condition)
+            put_spaced(mut p, "?")
+            print_node(tree, mut p, consequent)
+            put_spaced(mut p, ":")
+            print_node(tree, mut p, alternate)
+        },
+        .TypeExtends { type, parent } => {
+            print_node(tree, mut p, type)
+            space(mut p)
+            put(mut p, "extends")
+            print_operand(tree, mut p, parent)
+        },
+        .FunctionType { signature, is_constructor, is_abstract } => {
+            if is_abstract { put_word(mut p, "abstract") }
+            if is_constructor { put_word(mut p, "new") }
+            print_signature(tree, mut p, signature, "=>")
+        },
+        .TypeOperator { type, operator } => {
+            put(mut p, operator.name())
+            print_operand(tree, mut p, type)
+        },
+        .InferType { parameter } => {
+            put(mut p, "infer")
+            print_operand(tree, mut p, parameter)
+        },
+        .TypeQuery { name, arguments } => {
+            put(mut p, "typeof")
+            print_operand(tree, mut p, name)
+            print_type_arguments(tree, mut p, arguments)
+        },
+        .ImportType { source, attributes } => {
+            put(mut p, "import(")
+            print_node(tree, mut p, source)
+            if tree.list(attributes).len() > 0 {
+                put(mut p, ",")
+                space(mut p)
+                put(mut p, "{with:")
+                print_attributes(tree, mut p, attributes)
+                put(mut p, "}")
+            }
+            put(mut p, ")")
+        },
+        .TypePredicate { parameter, type, is_asserts } => {
+            if is_asserts { put_word(mut p, "asserts") }
+            print_node(tree, mut p, parameter)
+            if type is .Some(inner) {
+                space(mut p)
+                put(mut p, "is")
+                print_operand(tree, mut p, inner)
+            }
+        },
+        .MappedType { key, type, readonly, optional } => print_mapped_type(tree, mut p, key, type, readonly, optional),
+        .TypeLiteral { members } => print_type_members(tree, mut p, id, members),
+        _ => print_type_member(tree, mut p, id),
+    }
+}
+
+// With one type, the mark before it is all that makes it a list.
+priv fn print_joined(tree: Tree, mut p: Printer, types: ListId, mark: str) {
+    let items = tree.list(types)
+    if items.len() == 1 {
+        put(mut p, mark)
+        return print_operand(tree, mut p, items[0])
+    }
+    for i in 0..items.len() {
+        if i > 0 { put_spaced(mut p, mark) }
+        print_node(tree, mut p, items[i])
+    }
+}
+
+priv fn print_mapped_type(
+    tree: Tree,
+    mut p: Printer,
+    key: NodeId,
+    type: Option<NodeId>,
+    readonly: MappedMark,
+    optional: MappedMark,
+) {
+    let .MappedKey { name, constraint, renamed } = data_of(tree, key) else { return }
+    put(mut p, "{")
+    space(mut p)
+    print_mapped_mark(mut p, readonly, "readonly")
+    if readonly != .None { space(mut p) }
+    put(mut p, "[")
+    print_node(tree, mut p, name)
+    space(mut p)
+    put(mut p, "in")
+    print_operand(tree, mut p, constraint)
+    if renamed is .Some(other) {
+        space(mut p)
+        put(mut p, "as")
+        print_operand(tree, mut p, other)
+    }
+    put(mut p, "]")
+    print_mapped_mark(mut p, optional, "?")
+    print_annotation(tree, mut p, type, .None)
+    space(mut p)
+    put(mut p, "}")
+}
+
+priv fn print_mapped_mark(mut p: Printer, mark: MappedMark, word: str) {
+    match mark {
+        .None => return,
+        .Plain => (),
+        .Plus => put(mut p, "+"),
+        .Minus => put(mut p, "-"),
+    }
+    put(mut p, word)
+}
+
+priv fn print_type_members(tree: Tree, mut p: Printer, id: NodeId, members: ListId) {
+    put(mut p, "{")
+    let items = tree.list(members)
+    let is_open = is_on_lines(tree, p, id, members)
+    let opened = p.out.len()
+    if is_open { p.indent += 1 }
+    for item in items {
+        if is_open { start_line(tree, mut p, start_of(tree, item)) } else { space(mut p) }
+        pay_semicolon(mut p)
+        print_node(tree, mut p, item)
+        end_line(mut p)
+    }
+    if is_open {
+        p.indent -= 1
+        return close_brace(mut p, opened)
+    }
+    p.owes_semicolon = false
+    if items.len() > 0 { space(mut p) }
+    put(mut p, "}")
+}
+
+priv fn print_type_member(tree: Tree, mut p: Printer, id: NodeId) {
+    match data_of(tree, id) {
+        .PropertySignature { key, type, is_computed, is_optional, is_readonly } => {
+            if is_readonly { put_word(mut p, "readonly") }
+            print_key(tree, mut p, key, is_computed)
+            print_annotation(tree, mut p, type, if is_optional { .Optional } else { .None })
+        },
+        .MethodSignature { key, signature, kind, is_computed, is_optional, .. } => {
+            print_method_head(tree, mut p, signature, kind)
+            print_key(tree, mut p, key, is_computed)
+            if is_optional { put(mut p, "?") }
+            print_signature(tree, mut p, signature, ":")
+        },
+        .CallSignature { signature, is_constructor } => {
+            if is_constructor { put_word(mut p, "new") }
+            print_signature(tree, mut p, signature, ":")
+        },
+        .IndexSignature { parameter, type, is_readonly, is_static } => {
+            if is_static { put_word(mut p, "static") }
+            if is_readonly { put_word(mut p, "readonly") }
+            put(mut p, "[")
+            print_node(tree, mut p, parameter)
+            put(mut p, "]")
+            print_annotation(tree, mut p, .Some(type), .None)
+        },
+        _ => (),
+    }
+}
+
+priv fn print_declaration(tree: Tree, mut p: Printer, id: NodeId) {
+    match data_of(tree, id) {
+        .Modified { item, modifiers } => {
+            print_first_modifiers(mut p, modifiers, false)
+            print_statement(tree, mut p, item)
+        },
+        .FunctionOverload { name, signature } => {
+            print_function(tree, mut p, name, signature)
+            end_line(mut p)
+        },
+        .Interface { name, head, members } => {
+            put_word(mut p, "interface")
+            print_node(tree, mut p, name)
+            if head is .Some(inner) { print_interface_head(tree, mut p, inner) }
+            space(mut p)
+            print_type_members(tree, mut p, id, members)
+        },
+        .TypeAlias { name, parameters, type } => {
+            put_word(mut p, "type")
+            print_node(tree, mut p, name)
+            if parameters is .Some(generics) { print_node(tree, mut p, generics) }
+            put_spaced(mut p, "=")
+            print_node(tree, mut p, type)
+            end_line(mut p)
+        },
+        .Enum { name, members, is_const } => {
+            refuse_erasing(tree, mut p, id)
+            if is_const { put_word(mut p, "const") }
+            put_word(mut p, "enum")
+            print_node(tree, mut p, name)
+            space(mut p)
+            print_enum_members(tree, mut p, members)
+        },
+        .Namespace { name, body, kind } => {
+            refuse_erasing(tree, mut p, id)
+            match kind {
+                .Namespace => put_word(mut p, "namespace"),
+                .Module => put_word(mut p, "module"),
+                .Global => (),
+            }
+            print_node(tree, mut p, name)
+            if body is .Some(block) { print_nested(tree, mut p, block) } else { end_line(mut p) }
+        },
+        _ => (),
+    }
+}
+
+priv fn print_interface_head(tree: Tree, mut p: Printer, id: NodeId) {
+    let .InterfaceHead { parameters, parents } = data_of(tree, id) else { return }
+    if parameters is .Some(generics) { print_node(tree, mut p, generics) }
+    if tree.list(parents).len() == 0 { return }
+    space(mut p)
+    put_word(mut p, "extends")
+    print_list(tree, mut p, parents)
+}
+
+priv fn print_enum_members(tree: Tree, mut p: Printer, members: ListId) {
+    put(mut p, "{")
+    let opened = p.out.len()
+    p.indent += 1
+    let is_first = true
+    for one in tree.list(members) {
+        let .EnumMember { name, value } = data_of(tree, one) else { continue }
+        if !is_first { put(mut p, ",") }
+        is_first = false
+        start_line(tree, mut p, start_of(tree, one))
+        print_key(tree, mut p, name, false)
+        if value is .Some(expression) {
+            put_spaced(mut p, "=")
+            print_node(tree, mut p, expression)
+        }
+    }
+    p.indent -= 1
+    close_brace(mut p, opened)
+}

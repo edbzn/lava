@@ -1,0 +1,77 @@
+namespace lava
+
+// A place in a text. Columns are UTF-16 units and both count from 0: https://tc39.es/ecma426/.
+@derive(Copy)
+priv struct MapPoint {
+    at: u64 = 0,
+    line: i64 = 0,
+    column: i64 = 0,
+}
+
+priv fn move_to(mut place: MapPoint, text: [u8], to: u64) {
+    while place.at < to {
+        let c = text[place.at]
+        let line_break = if c >= 0x20 && c != 0xE2 { 0 } else { line_break_len(text, place.at) }
+        if line_break > 0 {
+            place.at += line_break
+            place.line += 1
+            place.column = 0
+        } else {
+            place.at += 1
+            // The first byte counts for its character, and one of four bytes takes two units.
+            if c & 0xC0 != 0x80 { place.column += if c >= 0xF0 { 2 } else { 1 } }
+        }
+    }
+}
+
+/// The source map of printed code, as JSON. The code must be printed from `tree` with `PrintOptions.has_mappings`.
+/// `path` is the path of the source, as seen from the map.
+pub fn Printed.source_map(printed: Printed, tree: Tree, path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(printed.mappings.len() * 6 + tree.source.len() + 100)
+    out.push_str("{\"version\":3,\"sources\":[")
+    out.push_str(std.json.encode(path))
+    out.push_str("],\"sourcesContent\":[")
+    out.push_str(std.json.encode(std.text.from_utf8_lossy(tree.source)))
+    out.push_str("],\"names\":[],\"mappings\":\"")
+    push_mappings(printed, tree.source, mut out)
+    out.push_str("\"}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn push_mappings(printed: Printed, source: [u8], mut out: std.bytes.Bytes) {
+    let code = printed.code.view_of()
+    let (here, there) = (MapPoint {}, MapPoint {})
+    let (last_here, last_there) = (MapPoint {}, MapPoint {})
+    let is_first = true
+    for one in printed.mappings {
+        let to = one.source.to_u64()
+        // The printer keeps the order of the source.
+        if to < there.at { continue }
+        move_to(mut here, code, one.at.to_u64())
+        move_to(mut there, source, to)
+        let is_same_line = here.line == last_here.line
+        for _ in last_here.line..here.line { out.push_byte(';') }
+        if is_same_line && !is_first { out.push_byte(',') }
+        push_vlq(mut out, if is_same_line { here.column - last_here.column } else { here.column })
+        // There is one source.
+        push_vlq(mut out, 0)
+        push_vlq(mut out, there.line - last_there.line)
+        push_vlq(mut out, there.column - last_there.column)
+        last_here = here
+        last_there = there
+        is_first = false
+    }
+}
+
+priv const BASE64: [u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+// https://tc39.es/ecma426/#sec-base64-vlq
+priv fn push_vlq(mut out: std.bytes.Bytes, value: i64) {
+    let rest = if value < 0 { ((-value).to_u64() << 1) | 1 } else { value.to_u64() << 1 }
+    loop {
+        let digit = rest & 31
+        rest >>= 5
+        out.push_byte(BASE64[if rest > 0 { digit | 32 } else { digit }])
+        if rest == 0 { return }
+    }
+}

@@ -1,0 +1,333 @@
+namespace lava
+
+// Prints any node but a statement or a member. A long `a + b + c` or `a.b().c()` is as deep as it is long, as all
+// before the last operator is its first part. So first parts are kept in a list, and only the others recurse: they are
+// as deep as the parser allows.
+priv fn print_node(tree: Tree, mut p: Printer, id: NodeId) {
+    let outside = p.chain.len()
+    let first = id
+    while first_part(data_of(tree, first)) is .Some(part) {
+        p.chain.push(first)
+        first = part
+    }
+    begin(tree, mut p, start_of(tree, first))
+    print_first(tree, mut p, first)
+    while p.chain.len() > outside {
+        let outer = p.chain[p.chain.len() - 1]
+        p.chain.truncate(p.chain.len() - 1)
+        print_rest(tree, mut p, outer)
+    }
+}
+
+// The child that a node starts with, if it has no token before it.
+@inline
+priv fn first_part(data: Node.Data) -> Option<NodeId> {
+    match data {
+        .Binary { left: part, .. }
+        | .Logical { left: part, .. }
+        | .Assignment { target: part, .. }
+        | .Conditional { condition: part, .. }
+        | .Member { object: part, .. }
+        | .Index { object: part, .. }
+        | .Call { callee: part, .. }
+        | .TaggedTemplate { tag: part, .. }
+        | .Update { argument: part, is_prefix: false, .. }
+        | .Chain { expression: part }
+        | .Default { target: part, .. }
+        | .NonNull { expression: part }
+        | .As { expression: part, .. }
+        | .Satisfies { expression: part, .. }
+        | .Instantiation { expression: part, .. }
+        | .ArrayType { element: part }
+        | .IndexedType { object: part, .. }
+        | .QualifiedName { left: part, .. }
+        | .TypeReference { name: part, .. } => .Some(part),
+        _ => .None,
+    }
+}
+
+// What follows the first part.
+priv fn print_rest(tree: Tree, mut p: Printer, id: NodeId) {
+    match data_of(tree, id) {
+        .Binary { right, operator, .. } | .Logical { right, operator, .. } => {
+            put_spaced(mut p, operator.name())
+            print_node(tree, mut p, right)
+        },
+        .Assignment { value, operator, .. } => {
+            put_spaced(mut p, operator.name())
+            print_node(tree, mut p, value)
+        },
+        .Default { value, .. } => {
+            put_spaced(mut p, "=")
+            print_node(tree, mut p, value)
+        },
+        .Conditional { consequent, alternate, .. } => {
+            put_spaced(mut p, "?")
+            print_node(tree, mut p, consequent)
+            put_spaced(mut p, ":")
+            print_node(tree, mut p, alternate)
+        },
+        .Member { property, is_optional, .. } => {
+            put(mut p, if is_optional { "?." } else { "." })
+            print_node(tree, mut p, property)
+        },
+        .Index { index, is_optional, .. } => {
+            put(mut p, if is_optional { "?.[" } else { "[" })
+            print_node(tree, mut p, index)
+            put(mut p, "]")
+        },
+        .Call { callee, arguments, is_optional } => {
+            // In `a?.<T>()` it stands before the types.
+            let has_mark = !p.erases && data_of(tree, callee) is .Instantiation { .. }
+            if is_optional && !has_mark { put(mut p, "?.") }
+            print_arguments(tree, mut p, arguments)
+        },
+        .TaggedTemplate { template, .. } => print_node(tree, mut p, template),
+        .Update { operator, .. } => put(mut p, operator.name()),
+        .Chain { .. } => (),
+        _ => if !p.erases { print_typed_rest(tree, mut p, id) },
+    }
+}
+
+// The same for the nodes that only TypeScript has.
+priv fn print_typed_rest(tree: Tree, mut p: Printer, id: NodeId) {
+    match data_of(tree, id) {
+        .NonNull { .. } => put(mut p, "!"),
+        .As { type, .. } => {
+            space(mut p)
+            put_word(mut p, "as")
+            print_node(tree, mut p, type)
+        },
+        .Satisfies { type, .. } => {
+            space(mut p)
+            put_word(mut p, "satisfies")
+            print_node(tree, mut p, type)
+        },
+        .Instantiation { arguments, .. } => {
+            let count = p.chain.len()
+            let is_optional = count > 0 && data_of(tree, p.chain[count - 1]) is .Call { is_optional: true, .. }
+            if is_optional { put(mut p, "?.") }
+            print_type_arguments(tree, mut p, arguments)
+        },
+        .ArrayType { .. } => put(mut p, "[]"),
+        .IndexedType { index, .. } => {
+            put(mut p, "[")
+            print_node(tree, mut p, index)
+            put(mut p, "]")
+        },
+        .QualifiedName { right, .. } => {
+            put(mut p, ".")
+            print_node(tree, mut p, right)
+        },
+        .TypeReference { arguments, .. } => print_type_arguments(tree, mut p, arguments),
+        _ => (),
+    }
+}
+
+// A node without a first part.
+priv fn print_first(tree: Tree, mut p: Printer, id: NodeId) {
+    match data_of(tree, id) {
+        .Reference { .. } | .Binding { .. } | .Name { .. } | .PrivateName { .. } | .Label { .. } | .String { .. }
+        | .This | .Super | .Null | .True | .False | .BigInt | .TemplateElement { .. } | .TypeName { .. }
+        | .KeywordType { .. } | .JsxName | .JsxText { .. } | .JsxString { .. } | .Skipped =>
+            put_source(tree, mut p, id),
+        .Number { .. } => {
+            put_source(tree, mut p, id)
+            let node = tree.node(id)
+            let text = tree.source[node.start.to_u64()..node.end.to_u64()]
+            if text.all({ c => std.text.is_ascii_digit(c) || c == '_' }) { p.whole_end = p.out.len() }
+        },
+        .RegExp { .. } => {
+            put_source(tree, mut p, id)
+            p.regexp_end = p.out.len()
+        },
+        .Template { parts } => for part in tree.list(parts) { print_node(tree, mut p, part) },
+        .Array { elements } | .ArrayPattern { elements } => print_elements(tree, mut p, id, elements),
+        .Hole => (),
+        .Object { properties } | .ObjectPattern { properties } => print_properties(tree, mut p, id, properties),
+        .Spread { argument: inner } | .Rest { target: inner } => {
+            put(mut p, "...")
+            print_node(tree, mut p, inner)
+        },
+        .Property { key, value, is_computed, is_shorthand }
+        | .PatternProperty { key, value, is_computed, is_shorthand } => {
+            if !is_shorthand {
+                print_key(tree, mut p, key, is_computed)
+                put(mut p, ":")
+                space(mut p)
+            }
+            print_node(tree, mut p, value)
+        },
+        .ObjectMethod { key, function, kind, is_computed } =>
+            print_method(tree, mut p, key, function, kind, is_computed),
+        .Parenthesized { expression } => {
+            put(mut p, "(")
+            print_node(tree, mut p, expression)
+            put(mut p, ")")
+        },
+        .Sequence { expressions } => print_list(tree, mut p, expressions),
+        .Unary { argument, operator } | .Update { argument, operator, .. } => {
+            put(mut p, operator.name())
+            print_node(tree, mut p, argument)
+        },
+        .New { callee, arguments } => {
+            put(mut p, "new")
+            print_operand(tree, mut p, callee)
+            print_arguments(tree, mut p, arguments)
+        },
+        .Await { argument } => {
+            put(mut p, "await")
+            print_operand(tree, mut p, argument)
+        },
+        .Yield { argument, is_delegate } => {
+            put(mut p, if is_delegate { "yield*" } else { "yield" })
+            if argument is .Some(value) { print_operand(tree, mut p, value) }
+        },
+        .ImportCall { source, options, phase } => {
+            put(mut p, "import")
+            match phase {
+                .Evaluation => (),
+                .Source => put(mut p, ".source"),
+                .Defer => put(mut p, ".defer"),
+            }
+            put(mut p, "(")
+            print_node(tree, mut p, source)
+            if options is .Some(value) { print_next(tree, mut p, value) }
+            put(mut p, ")")
+        },
+        .ImportMeta => put(mut p, "import.meta"),
+        .NewTarget => put(mut p, "new.target"),
+        .FunctionExpression { name, signature, body } => {
+            print_function(tree, mut p, name, signature)
+            print_body(tree, mut p, body)
+        },
+        .Arrow { signature, body } => print_arrow(tree, mut p, signature, body),
+        .ClassExpression { name, parent, members } => print_class(tree, mut p, name, parent, members),
+        .Decorated { decorators, item } => {
+            print_decorators(tree, mut p, decorators)
+            print_node(tree, mut p, item)
+        },
+        .Decorator { expression } => {
+            put(mut p, "@")
+            print_node(tree, mut p, expression)
+        },
+        .TypeAssertion { type, expression } => print_assertion(tree, mut p, type, expression),
+        .JsxElement { .. } | .JsxFragment { .. } | .JsxExpression { .. } | .JsxSpread { .. } | .JsxNamespacedName { .. }
+        | .JsxAttribute { .. } | .JsxOpening { .. } => print_jsx(tree, mut p, id),
+        _ => print_type(tree, mut p, id),
+    }
+}
+
+// After a word such as `await`.
+priv fn print_operand(tree: Tree, mut p: Printer, id: NodeId) {
+    space(mut p)
+    print_node(tree, mut p, id)
+}
+
+priv fn print_next(tree: Tree, mut p: Printer, id: NodeId) {
+    put(mut p, ",")
+    print_operand(tree, mut p, id)
+}
+
+priv fn print_list(tree: Tree, mut p: Printer, list: ListId) {
+    let is_first = true
+    for item in tree.list(list) {
+        if is_first { print_node(tree, mut p, item) } else { print_next(tree, mut p, item) }
+        is_first = false
+    }
+}
+
+priv fn print_arguments(tree: Tree, mut p: Printer, list: ListId) {
+    put(mut p, "(")
+    print_list(tree, mut p, list)
+    put(mut p, ")")
+}
+
+priv fn print_elements(tree: Tree, mut p: Printer, id: NodeId, elements: ListId) {
+    put(mut p, "[")
+    let items = tree.list(elements)
+    let is_open = is_on_lines(tree, p, id, elements)
+    if is_open { p.indent += 1 }
+    for i in 0..items.len() {
+        let is_hole = data_of(tree, items[i]) is .Hole
+        if i > 0 {
+            put(mut p, ",")
+            if !is_open && !is_hole { space(mut p) }
+        }
+        if is_open { break_line(mut p) }
+        print_node(tree, mut p, items[i])
+        // `[a, ,]` has two, and the last `,` counts for nothing.
+        if is_hole && i + 1 == items.len() { put(mut p, ",") }
+    }
+    if is_open {
+        p.indent -= 1
+        break_line(mut p)
+    }
+    put(mut p, "]")
+}
+
+priv fn print_properties(tree: Tree, mut p: Printer, id: NodeId, properties: ListId) {
+    let items = tree.list(properties)
+    if items.len() == 0 { return put(mut p, "{}") }
+    put(mut p, "{")
+    let is_open = is_on_lines(tree, p, id, properties)
+    if is_open { p.indent += 1 }
+    for i in 0..items.len() {
+        if i > 0 { put(mut p, ",") }
+        if is_open { break_line(mut p) } else { space(mut p) }
+        print_node(tree, mut p, items[i])
+    }
+    if is_open {
+        p.indent -= 1
+        break_line(mut p)
+    } else {
+        space(mut p)
+    }
+    put(mut p, "}")
+}
+
+// Whether each item gets a line of its own: when the first has one in the source.
+priv fn is_on_lines(tree: Tree, p: Printer, id: NodeId, list: ListId) -> bool {
+    let items = tree.list(list)
+    if p.is_minified || items.len() == 0 { return false }
+    holds_line_break(tree.source, start_of(tree, id).to_u64(), start_of(tree, items[0]).to_u64())
+}
+
+// In TypeScript a mark and a type may follow, and a key in brackets that has them is a node of its own.
+priv fn print_key(tree: Tree, mut p: Printer, key: NodeId, is_computed: bool) {
+    match data_of(tree, key) {
+        .Typed { target, annotation, mark } => {
+            print_key(tree, mut p, target, false)
+            print_annotation(tree, mut p, annotation, mark)
+        },
+        .ComputedKey { expression } => print_key(tree, mut p, expression, true),
+        _ if is_computed => {
+            put(mut p, "[")
+            print_node(tree, mut p, key)
+            put(mut p, "]")
+        },
+        _ => print_node(tree, mut p, key),
+    }
+}
+
+priv fn print_decorators(tree: Tree, mut p: Printer, decorators: ListId) {
+    for one in tree.list(decorators) {
+        print_node(tree, mut p, one)
+        space(mut p)
+    }
+}
+
+priv fn print_assertion(tree: Tree, mut p: Printer, type: NodeId, expression: NodeId) {
+    if !p.erases {
+        put(mut p, "<")
+        print_node(tree, mut p, type)
+        put(mut p, ">")
+        return print_node(tree, mut p, expression)
+    }
+    // Without the `<T>`, a `{` or `function` could stand where a statement or the body of an arrow starts.
+    let is_safe = data_of(tree, expression) is .Reference { .. } | .Parenthesized { .. } | .This | .Number { .. }
+    if is_safe { return print_node(tree, mut p, expression) }
+    put(mut p, "(")
+    print_node(tree, mut p, expression)
+    put(mut p, ")")
+}

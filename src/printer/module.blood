@@ -1,0 +1,187 @@
+namespace lava
+
+priv fn print_module_item(tree: Tree, mut p: Printer, id: NodeId) {
+    match data_of(tree, id) {
+        .Import { specifiers, source, phase, is_type } =>
+            print_import(tree, mut p, specifiers, source, phase, is_type),
+        .ExportDeclaration { declaration } => {
+            put_word(mut p, "export")
+            print_statement(tree, mut p, declaration)
+        },
+        .ExportDefault { value } => {
+            put_word(mut p, "export")
+            put(mut p, "default")
+            space(mut p)
+            if is_declared(tree, value) { return print_statement(tree, mut p, value) }
+            print_node(tree, mut p, value)
+            end_line(mut p)
+        },
+        .ExportNames { specifiers, source, is_type } => {
+            put(mut p, "export")
+            space(mut p)
+            if is_type { put_word(mut p, "type") }
+            print_specifiers(tree, mut p, specifiers)
+            if source is .Some(from) { print_from(tree, mut p, from) }
+            end_line(mut p)
+        },
+        .ExportAll { name, source, is_type } => {
+            put(mut p, "export")
+            space(mut p)
+            if is_type { put_word(mut p, "type") }
+            put(mut p, "*")
+            if name is .Some(exported) {
+                space(mut p)
+                put(mut p, "as")
+                print_operand(tree, mut p, exported)
+            }
+            print_from(tree, mut p, source)
+            end_line(mut p)
+        },
+        .ImportEquals { local, target, is_type } => {
+            refuse_erasing(tree, mut p, id)
+            put_word(mut p, "import")
+            if is_type { put_word(mut p, "type") }
+            print_node(tree, mut p, local)
+            put_spaced(mut p, "=")
+            print_node(tree, mut p, target)
+            end_line(mut p)
+        },
+        .ExportEquals { value } => {
+            refuse_erasing(tree, mut p, id)
+            put(mut p, "export")
+            put_spaced(mut p, "=")
+            print_node(tree, mut p, value)
+            end_line(mut p)
+        },
+        .ExportNamespace { name } => {
+            put_word(mut p, "export as namespace")
+            print_node(tree, mut p, name)
+            end_line(mut p)
+        },
+        _ => (),
+    }
+}
+
+// Whether the value of an `export default` is a declaration, which ends without a `;`.
+priv fn is_declared(tree: Tree, value: NodeId) -> bool {
+    match data_of(tree, value) {
+        .FunctionDeclaration { .. } | .FunctionOverload { .. } | .ClassDeclaration { .. } | .Interface { .. }
+        | .Modified { .. } => true,
+        .Decorated { item, .. } => is_declared(tree, item),
+        _ => false,
+    }
+}
+
+priv fn print_from(tree: Tree, mut p: Printer, source: NodeId) {
+    space(mut p)
+    put(mut p, "from")
+    space(mut p)
+    print_source(tree, mut p, source)
+}
+
+priv fn print_source(tree: Tree, mut p: Printer, id: NodeId) {
+    let .ModuleSource { value, attributes } = data_of(tree, id) else { return }
+    print_node(tree, mut p, value)
+    if tree.list(attributes).len() == 0 { return }
+    put_spaced(mut p, "with")
+    print_attributes(tree, mut p, attributes)
+}
+
+priv fn print_attributes(tree: Tree, mut p: Printer, attributes: ListId) {
+    put(mut p, "{")
+    space(mut p)
+    let is_first = true
+    for one in tree.list(attributes) {
+        let .ImportAttribute { key, value } = data_of(tree, one) else { continue }
+        if is_first { print_node(tree, mut p, key) } else { print_next(tree, mut p, key) }
+        is_first = false
+        put(mut p, ":")
+        print_operand(tree, mut p, value)
+    }
+    space(mut p)
+    put(mut p, "}")
+}
+
+priv fn print_import(
+    tree: Tree,
+    mut p: Printer,
+    specifiers: ListId,
+    source: NodeId,
+    phase: ImportPhase,
+    is_type: bool,
+) {
+    put(mut p, "import")
+    space(mut p)
+    if is_type { put_word(mut p, "type") }
+    match phase {
+        .Evaluation => (),
+        .Source => put_word(mut p, "source"),
+        .Defer => put(mut p, "defer"),
+    }
+    let has_names = is_type
+    let is_first = true
+    for one in tree.list(specifiers) {
+        let node = data_of(tree, one)
+        if node is .ImportSpecifier { .. } {
+            has_names = true
+            break
+        }
+        has_names = false
+        if !is_first {
+            put(mut p, ",")
+            space(mut p)
+        }
+        is_first = false
+        begin(tree, mut p, start_of(tree, one))
+        match node {
+            .ImportDefault { local } => print_node(tree, mut p, local),
+            .ImportNamespace { local } => {
+                put(mut p, "*")
+                space(mut p)
+                put(mut p, "as")
+                print_operand(tree, mut p, local)
+            },
+            _ => (),
+        }
+    }
+    if has_names {
+        if !is_first {
+            put(mut p, ",")
+            space(mut p)
+        }
+        print_specifiers(tree, mut p, specifiers)
+        is_first = false
+    }
+    if is_first { print_source(tree, mut p, source) } else { print_from(tree, mut p, source) }
+    end_line(mut p)
+}
+
+// The names in braces.
+priv fn print_specifiers(tree: Tree, mut p: Printer, specifiers: ListId) {
+    put(mut p, "{")
+    let is_first = true
+    for one in tree.list(specifiers) {
+        let (from, to, is_type) = match data_of(tree, one) {
+            .ImportSpecifier { imported, local, is_type } => (imported, local, is_type),
+            .ExportSpecifier { local, exported, is_type } => (local, exported, is_type),
+            _ => continue,
+        }
+        if is_type && p.erases { continue }
+        if !is_first { put(mut p, ",") }
+        is_first = false
+        space(mut p)
+        if is_type { put_word(mut p, "type") }
+        print_node(tree, mut p, from)
+        if is_same_text(tree, from, to) { continue }
+        space(mut p)
+        put(mut p, "as")
+        print_operand(tree, mut p, to)
+    }
+    if !is_first { space(mut p) }
+    put(mut p, "}")
+}
+
+priv fn is_same_text(tree: Tree, a: NodeId, b: NodeId) -> bool {
+    let (x, y) = (tree.node(a), tree.node(b))
+    tree.source[x.start.to_u64()..x.end.to_u64()] == tree.source[y.start.to_u64()..y.end.to_u64()]
+}

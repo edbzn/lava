@@ -15,6 +15,7 @@ A parser for JavaScript, TypeScript and JSX, written in [Blood](https://github.c
 - **Super fast.** 1.2 to 1.4x as fast as oxc, 1.7 to 1.9x with scopes. See the [benchmarks](benchmarks/README.md).
 - **Tested.** Passes all 103,752 test262 cases. Matches TypeScript on 12,388 syntax trees and 271,954 references.
 - **Complete.** Scopes, early errors, comments, error recovery, imports and exports.
+- **Prints too.** Pretty or minified, with source maps, and without types if you like. 62,686 files give the same tree again.
 - **RegExp too.** Parses patterns, and agrees with Node on 100,000 random ones.
 - **No dependencies.** For Blood, C, Node, Bun, Deno and the browser.
 
@@ -51,6 +52,18 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, lava.Error } {
     }
 }
 ```
+
+`tree.print()` gives the code back, and `tree.print_javascript()` leaves out the types:
+
+```blood
+let tree = lava.parse(b"let a: number = b as any", lava.Options { dialect: .TypeScript })?
+let printed = tree.print_javascript(lava.PrintOptions { is_minified: true, has_mappings: true })?
+printed.code // let a=b;
+printed.source_map(tree, "a.ts")
+```
+
+It erases types and does not compile: an `enum`, a `namespace` with values or a parameter property is an error.
+Parentheses and names stay as they are, so a minifier makes smaller code.
 
 [examples/globals.blood](examples/globals.blood) reads a file and prints errors. The node types are in
 [src/ast/node.blood](src/ast/node.blood).

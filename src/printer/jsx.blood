@@ -1,0 +1,60 @@
+namespace lava
+
+// Text and strings are copied: space counts in them. Nothing here may touch what follows it, so no `put` is needed.
+priv fn print_jsx(tree: Tree, mut p: Printer, id: NodeId) {
+    match data_of(tree, id) {
+        .JsxElement { opening, children, closing } => {
+            print_node(tree, mut p, opening)
+            for child in tree.list(children) { print_child(tree, mut p, child) }
+            if closing is .Some(name) {
+                p.out.push_str("</")
+                print_node(tree, mut p, name)
+                p.out.push_byte('>')
+            }
+        },
+        .JsxFragment { children } => {
+            put(mut p, "<>")
+            for child in tree.list(children) { print_child(tree, mut p, child) }
+            p.out.push_str("</>")
+        },
+        .JsxOpening { name, attributes, is_self_closing } => {
+            put(mut p, "<")
+            print_node(tree, mut p, name)
+            for one in tree.list(attributes) {
+                p.out.push_byte(' ')
+                print_node(tree, mut p, one)
+            }
+            if is_self_closing { space(mut p) }
+            p.out.push_str(if is_self_closing { "/>" } else { ">" })
+        },
+        .JsxAttribute { name, value } => {
+            print_node(tree, mut p, name)
+            if value is .Some(inner) {
+                p.out.push_byte('=')
+                print_node(tree, mut p, inner)
+            }
+        },
+        .JsxNamespacedName { prefix, name } => {
+            print_node(tree, mut p, prefix)
+            p.out.push_byte(':')
+            print_node(tree, mut p, name)
+        },
+        .JsxExpression { expression } => {
+            put(mut p, "{")
+            if expression is .Some(value) { print_node(tree, mut p, value) }
+            put(mut p, "}")
+        },
+        .JsxSpread { argument } => {
+            put(mut p, "{...")
+            print_node(tree, mut p, argument)
+            put(mut p, "}")
+        },
+        _ => (),
+    }
+}
+
+priv fn print_child(tree: Tree, mut p: Printer, id: NodeId) {
+    let node = tree.node(id)
+    if !(node.data is .JsxText { .. }) { return print_node(tree, mut p, id) }
+    p.out.push_bytes(tree.source[node.start.to_u64()..node.end.to_u64()])
+}

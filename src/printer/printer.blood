@@ -1,0 +1,256 @@
+/// The printer. It writes a tree back as source text, for tools that change or minify code.
+namespace lava
+
+@derive(Copy)
+pub struct PrintOptions {
+    /// True to leave out the space, line breaks and semicolons that the code does not need.
+    pub is_minified: bool = false,
+    /// True to keep the comments that mean something to tools: every `Comment.Content` but `Prose` and `Jsdoc`.
+    pub has_comments: bool = true,
+    /// True to fill `Printed.mappings`, which a source map needs.
+    pub has_mappings: bool = false,
+}
+
+/// Links the byte `at` of the printed code to the byte `source` of the text that the tree was parsed from.
+@derive(Copy, Eq, Show)
+pub struct Mapping {
+    pub at: u32,
+    pub source: u32,
+}
+
+pub struct Printed {
+    pub code: std.bytes.Bytes,
+    /// In the order of the code. Empty without `PrintOptions.has_mappings`.
+    pub mappings: Vec<Mapping>,
+}
+
+/// Syntax that `Tree.print_javascript` can not erase, as it does something at run time: an `enum`, a `namespace` with
+/// values, a parameter property, `import a = b` or `export = a`. `at` is the byte offset where it starts.
+@derive(Copy, Eq, Show)
+pub struct NotErasable { pub at: u32 }
+
+priv struct Printer {
+    out: std.bytes.Bytes,
+    is_minified: bool,
+    has_mappings: bool,
+    // Leaves out what only TypeScript has.
+    erases: bool,
+    indent: u64 = 0,
+    // A `;` that is only written when something follows that needs it.
+    owes_semicolon: bool = false,
+    // Where a RegExp ended last, and a whole number: the next token may not touch them.
+    regexp_end: u64 = 0,
+    whole_end: u64 = 0,
+    mappings: Vec<Mapping> = [],
+    // The nodes whose first part is being printed: see `print_node`.
+    chain: Vec<NodeId> = [],
+    refused: Option<u32> = .None,
+    // Each holds indices into `Tree.comments`, and how many of them are done.
+    notes: Vec<u32> = [],
+    notes_done: u64 = 0,
+    // Where the next of `notes` belongs.
+    next_note: u32 = std.u32.MAX,
+    licenses: Vec<u32> = [],
+    licenses_done: u64 = 0,
+}
+
+/// The source text of `tree`. It gives the same tree when parsed again with the same options. Literals and names are
+/// copied from the source, so escapes stay as they are. Parentheses stay too.
+pub fn Tree.print(tree: Tree, options: PrintOptions = PrintOptions {}) -> Printed {
+    let printer = print_program(tree, options, false)
+    let Printer { out, mappings, .. } = move printer
+    Printed { code: move out, mappings: move mappings }
+}
+
+/// Like `Tree.print`, but without types and all else that only TypeScript has. As with `verbatimModuleSyntax`, an
+/// import or export stays unless it has the word `type`. JSX stays.
+pub fn Tree.print_javascript(
+    tree: Tree,
+    options: PrintOptions = PrintOptions {},
+) -> Printed fails { NotErasable } {
+    let printer = print_program(tree, options, true)
+    if printer.refused is .Some(at) { fail NotErasable { at } }
+    let Printer { out, mappings, .. } = move printer
+    Printed { code: move out, mappings: move mappings }
+}
+
+priv fn print_program(tree: Tree, options: PrintOptions, erases: bool) -> Printer {
+    let printer = Printer {
+        out: std.bytes.Bytes.with_capacity(tree.source.len()),
+        is_minified: options.is_minified,
+        has_mappings: options.has_mappings,
+        erases,
+    }
+    if options.has_comments { sort_comments(tree, mut printer) }
+    print_hashbang(tree, mut printer)
+    let .Program { body, .. } = data_of(tree, tree.root()) else { return printer }
+    print_statements(tree, mut printer, body)
+    // So that the code may stand before other code.
+    pay_semicolon(mut printer)
+    if printer.licenses_done < printer.licenses.len() { start_line(tree, mut printer, std.u32.MAX) }
+    let is_open = printer.out.len() > 0 && printer.out.view_of()[printer.out.len() - 1] != '\n'
+    if is_open && !options.is_minified { printer.out.push_byte('\n') }
+    printer
+}
+
+// The code can not run without it, so it is no matter of `has_comments`.
+priv fn print_hashbang(tree: Tree, mut p: Printer) {
+    if tree.comments.len() == 0 || tree.comments[0].kind != .Hashbang { return }
+    let first = tree.comments[0]
+    p.out.push_bytes(tree.source[first.start.to_u64()..first.end.to_u64()])
+    p.out.push_byte('\n')
+}
+
+// Writes a token, after a space if it would become another one together with what stands before.
+@inline
+priv fn put(mut p: Printer, text: [u8]) {
+    if touches(p, text) { p.out.push_byte(' ') }
+    p.out.push_bytes(text)
+}
+
+@inline
+priv fn touches(p: Printer, text: [u8]) -> bool {
+    let len = p.out.len()
+    if len == 0 || text.len() == 0 { return false }
+    let last = p.out.view_of()[len - 1]
+    let first = text[0]
+    if is_word_part(first) { return is_word_part(last) || p.regexp_end == len }
+    match first {
+        // `a - -b` and `a + ++b`. In a script `<!--` starts a comment.
+        '+' | '-' => last == first || (last == '!' && len > 1 && p.out.view_of()[len - 2] == '<'),
+        // `a / /b/` and `/a/ / b`.
+        '/' => last == '/',
+        // `a < <b/>` and `a<<T>() => T>`.
+        '<' => last == '<',
+        // `a! = b` and `a! === b`
+        '=' => last == '!',
+        // `1 .a`
+        '.' => p.whole_end == len,
+        _ => false,
+    }
+}
+
+// Whether a word goes on with it. All letters that are not ASCII count.
+@inline
+priv fn is_word_part(c: u8) -> bool { WORD_BYTES.contains(c) || c == '\\' || c >= 0x80 }
+
+// Space that is only there to read the code.
+@inline
+priv fn space(mut p: Printer) {
+    if !p.is_minified { p.out.push_byte(' ') }
+}
+
+@inline
+priv fn put_spaced(mut p: Printer, text: [u8]) {
+    space(mut p)
+    put(mut p, text)
+    space(mut p)
+}
+
+// A word with a space after it.
+@inline
+priv fn put_word(mut p: Printer, text: [u8]) {
+    put(mut p, text)
+    p.out.push_byte(' ')
+}
+
+priv fn put_source(tree: Tree, mut p: Printer, id: NodeId) {
+    let node = tree.node(id)
+    put(mut p, tree.source[node.start.to_u64()..node.end.to_u64()])
+}
+
+@inline
+priv fn end_line(mut p: Printer) {
+    if p.is_minified { p.owes_semicolon = true } else { put(mut p, ";") }
+}
+
+@inline
+priv fn pay_semicolon(mut p: Printer) {
+    if p.owes_semicolon { p.out.push_byte(';') }
+    p.owes_semicolon = false
+}
+
+priv fn break_line(mut p: Printer) {
+    if p.is_minified || p.out.len() == 0 { return }
+    if p.out.view_of()[p.out.len() - 1] != '\n' { p.out.push_byte('\n') }
+    for _ in 0..p.indent { p.out.push_str("  ") }
+}
+
+// Before a statement or a member that starts at `start` in the source.
+priv fn start_line(tree: Tree, mut p: Printer, start: u32) {
+    pay_semicolon(mut p)
+    break_line(mut p)
+    while p.licenses_done < p.licenses.len() {
+        let comment = tree.comments[p.licenses[p.licenses_done].to_u64()]
+        if comment.start >= start { return }
+        p.licenses_done += 1
+        put(mut p, tree.source[comment.start.to_u64()..comment.end.to_u64()])
+        if comment.kind == .Block { break_line(mut p) } else { p.out.push_byte('\n') }
+    }
+}
+
+// After the last line inside, whose `;` is not needed. The code was `opened` long after the `{`.
+priv fn close_brace(mut p: Printer, opened: u64) {
+    p.owes_semicolon = false
+    if p.out.len() > opened { break_line(mut p) }
+    put(mut p, "}")
+}
+
+// Before the first token of a node that starts at `start`.
+@inline
+priv fn begin(tree: Tree, mut p: Printer, start: u32) {
+    if start >= p.next_note { print_notes(tree, mut p, start) }
+    if p.has_mappings { add_mapping(mut p, start) }
+}
+
+@inline(never)
+priv fn add_mapping(mut p: Printer, source: u32) {
+    let at = p.out.len().to_u32()
+    let count = p.mappings.len()
+    // Without a token between them the last is the closest: in `a=>b` for `(a) => b`, that of the name.
+    if count > 0 && p.mappings[count - 1].at == at { p.mappings.truncate(count - 1) }
+    p.mappings.push(Mapping { at, source })
+}
+
+// A license goes before the next statement. All others belong right before their token.
+priv fn sort_comments(tree: Tree, mut p: Printer) {
+    for i in 0..tree.comments.len() {
+        match tree.comments[i].content {
+            .Prose | .Jsdoc => (),
+            .License | .JsdocLicense | .Coverage | .CoverageFile => p.licenses.push(i.to_u32()),
+            .Pure | .NoSideEffects | .PropertyKey | .Webpack | .Turbopack | .Vite => p.notes.push(i.to_u32()),
+        }
+    }
+    find_next_note(tree, mut p)
+}
+
+priv fn find_next_note(tree: Tree, mut p: Printer) {
+    p.next_note = std.u32.MAX
+    if p.notes_done < p.notes.len() { p.next_note = tree.comments[p.notes[p.notes_done].to_u64()].end }
+}
+
+@inline(never)
+priv fn print_notes(tree: Tree, mut p: Printer, start: u32) {
+    while start >= p.next_note {
+        let comment = tree.comments[p.notes[p.notes_done].to_u64()]
+        p.notes_done += 1
+        find_next_note(tree, mut p)
+        // At the end of a line it counts as a part of that line, but it is still about what comes next.
+        let between = tree.source[comment.end.to_u64()..start.to_u64()]
+        let is_next = comment.attached_to == start || between.all({ c => std.text.is_ascii_space(c) })
+        if is_next { print_note(tree, mut p, comment) }
+    }
+}
+
+// As a block comment on one line: after `return` a line break would end the statement.
+priv fn print_note(tree: Tree, mut p: Printer, comment: Comment) {
+    let has_end = comment.kind == .Block
+    let end = if has_end { comment.end - 2 } else { comment.end }
+    let text = tree.source[comment.start.to_u64() + 2..end.to_u64()]
+    let is_plain = !holds_line_break(text, 0, text.len()) && std.bytes.find(text, 0, text.len(), b"*/") == text.len()
+    if !is_plain { return }
+    put(mut p, "/*")
+    p.out.push_bytes(text)
+    p.out.push_str("*/")
+    space(mut p)
+}

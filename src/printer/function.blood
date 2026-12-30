@@ -1,0 +1,204 @@
+namespace lava
+
+priv fn kind_of(tree: Tree, signature: NodeId) -> FunctionKind {
+    let .Signature { kind, .. } = data_of(tree, signature) else { return .Normal }
+    kind
+}
+
+// All before the body.
+priv fn print_function(tree: Tree, mut p: Printer, name: Option<NodeId>, signature: NodeId) {
+    let kind = kind_of(tree, signature)
+    if kind is .Async | .AsyncGenerator { put_word(mut p, "async") }
+    put(mut p, "function")
+    if kind is .Generator | .AsyncGenerator { put(mut p, "*") }
+    space(mut p)
+    if name is .Some(binding) { print_node(tree, mut p, binding) }
+    print_signature(tree, mut p, signature, ":")
+}
+
+priv fn print_method_head(tree: Tree, mut p: Printer, signature: NodeId, kind: MethodKind) {
+    match kind {
+        .Get => put_word(mut p, "get"),
+        .Set => put_word(mut p, "set"),
+        .Method | .Constructor => (),
+    }
+    let function = kind_of(tree, signature)
+    if function is .Async | .AsyncGenerator { put_word(mut p, "async") }
+    if function is .Generator | .AsyncGenerator { put(mut p, "*") }
+}
+
+priv fn print_method(
+    tree: Tree,
+    mut p: Printer,
+    key: NodeId,
+    function: NodeId,
+    kind: MethodKind,
+    is_computed: bool,
+) {
+    let .FunctionExpression { signature, body, .. } = data_of(tree, function) else { return }
+    print_method_head(tree, mut p, signature, kind)
+    print_key(tree, mut p, key, is_computed)
+    print_signature(tree, mut p, signature, ":")
+    print_body(tree, mut p, body)
+}
+
+// `sign` stands before the type that it returns.
+priv fn print_signature(tree: Tree, mut p: Printer, id: NodeId, sign: str, is_arrow: bool = false) {
+    let .Signature { parameters, returns, .. } = data_of(tree, id) else { return }
+    let items = tree.list(parameters)
+    let has_generics = items.len() > 0 && data_of(tree, items[0]) is .TypeParameters { .. }
+    if has_generics && !p.erases { print_generics(tree, mut p, items[0], is_arrow) }
+    put(mut p, "(")
+    let count: u64 = 0
+    for i in (if has_generics { 1u64 } else { 0u64 })..items.len() {
+        if p.erases && data_of(tree, items[i]) is .ThisParameter { .. } { continue }
+        if count > 0 { print_next(tree, mut p, items[i]) } else { print_node(tree, mut p, items[i]) }
+        count += 1
+    }
+    put(mut p, ")")
+    print_returns(tree, mut p, returns, sign)
+}
+
+// In a file with JSX the `<T>` of an arrow would be an element, and `<T,>` is not.
+priv fn print_generics(tree: Tree, mut p: Printer, id: NodeId, is_arrow: bool) {
+    let .TypeParameters { parameters } = data_of(tree, id) else { return }
+    put(mut p, "<")
+    print_list(tree, mut p, parameters)
+    if is_arrow && tree.list(parameters).len() == 1 { put(mut p, ",") }
+    put(mut p, ">")
+}
+
+priv fn print_returns(tree: Tree, mut p: Printer, returns: Option<NodeId>, sign: str) {
+    if p.erases { return }
+    let .Some(id) = returns else { return }
+    let .ReturnType { type } = data_of(tree, id) else { return }
+    if sign == "=>" { space(mut p) }
+    put(mut p, sign)
+    space(mut p)
+    print_node(tree, mut p, type)
+}
+
+priv fn print_arrow(tree: Tree, mut p: Printer, signature: NodeId, body: NodeId) {
+    if kind_of(tree, signature) == .Async { put_word(mut p, "async") }
+    if lone_name(tree, signature) is .Some(name) && p.is_minified {
+        print_node(tree, mut p, name)
+    } else {
+        print_signature(tree, mut p, signature, ":", true)
+    }
+    space(mut p)
+    put(mut p, "=>")
+    if data_of(tree, body) is .FunctionBody { .. } { return print_body(tree, mut p, body) }
+    print_operand(tree, mut p, body)
+}
+
+// The one parameter of `a => b`, which needs no parentheses.
+priv fn lone_name(tree: Tree, signature: NodeId) -> Option<NodeId> {
+    let .Signature { parameters, returns: .None, .. } = data_of(tree, signature) else { return .None }
+    let items = tree.list(parameters)
+    if items.len() == 1 && data_of(tree, items[0]) is .Binding { .. } { .Some(items[0]) } else { .None }
+}
+
+// `{ }` of a function, with a space before it.
+priv fn print_body(tree: Tree, mut p: Printer, id: NodeId) {
+    space(mut p)
+    if data_of(tree, id) is .FunctionBody { body, .. } { print_braces(tree, mut p, body) }
+}
+
+priv fn print_class(tree: Tree, mut p: Printer, name: Option<NodeId>, parent: Option<NodeId>, members: ListId) {
+    put(mut p, "class")
+    if name is .Some(binding) { print_operand(tree, mut p, binding) }
+    let super = parent
+    let implements: Option<NodeId> = .None
+    if parent is .Some(head) && data_of(tree, head) is .ClassHead { parameters, parent: inner, implements: types } {
+        super = inner
+        implements = types
+        if parameters is .Some(generics) && !p.erases { print_node(tree, mut p, generics) }
+    }
+    if super is .Some(expression) {
+        space(mut p)
+        put(mut p, "extends")
+        print_operand(tree, mut p, expression)
+    }
+    if implements is .Some(types) && !p.erases { print_operand(tree, mut p, types) }
+    space(mut p)
+    put(mut p, "{")
+    let opened = p.out.len()
+    p.indent += 1
+    for member in tree.list(members) {
+        if p.erases && is_erased_member(tree, member) { continue }
+        start_line(tree, mut p, start_of(tree, member))
+        begin(tree, mut p, start_of(tree, member))
+        print_member(tree, mut p, member, NO_MODIFIERS)
+    }
+    p.indent -= 1
+    close_brace(mut p, opened)
+}
+
+priv fn is_erased_member(tree: Tree, id: NodeId) -> bool {
+    match data_of(tree, id) {
+        .MethodSignature { .. } | .IndexSignature { .. } => true,
+        .Modified { item, modifiers } => modifiers.is_abstract || modifiers.is_declare || is_erased_member(tree, item),
+        .Decorated { item, .. } => is_erased_member(tree, item),
+        _ => false,
+    }
+}
+
+// The order of the words is that of `add_modifier`, with `static` before `override`.
+priv fn print_first_modifiers(mut p: Printer, words: TypeModifiers, is_static: bool) {
+    if !p.erases {
+        match words.accessibility {
+            .None => (),
+            .Public => put_word(mut p, "public"),
+            .Protected => put_word(mut p, "protected"),
+            .Private => put_word(mut p, "private"),
+        }
+        if words.is_declare { put_word(mut p, "declare") }
+        if words.is_abstract { put_word(mut p, "abstract") }
+    }
+    if is_static { put_word(mut p, "static") }
+    if p.erases { return }
+    if words.is_override { put_word(mut p, "override") }
+    if words.is_readonly { put_word(mut p, "readonly") }
+}
+
+priv fn print_member(tree: Tree, mut p: Printer, id: NodeId, words: TypeModifiers) {
+    match data_of(tree, id) {
+        .Decorated { decorators, item } => {
+            print_decorators(tree, mut p, decorators)
+            print_member(tree, mut p, item, words)
+        },
+        .Modified { item, modifiers } => print_member(tree, mut p, item, modifiers),
+        .Method { key, function, kind, is_computed, is_static } => {
+            print_first_modifiers(mut p, words, is_static)
+            print_method(tree, mut p, key, function, kind, is_computed)
+        },
+        .Field { key, value, is_computed, is_static, is_accessor } => {
+            print_first_modifiers(mut p, words, is_static)
+            if is_accessor { put_word(mut p, "accessor") }
+            print_key(tree, mut p, key, is_computed)
+            if value is .Some(expression) {
+                put_spaced(mut p, "=")
+                print_node(tree, mut p, expression)
+            }
+            end_line(mut p)
+        },
+        .StaticBlock { body } => {
+            put(mut p, "static")
+            space(mut p)
+            print_braces(tree, mut p, body)
+        },
+        .MethodSignature { key, signature, kind, is_computed, is_optional, is_static } => {
+            print_first_modifiers(mut p, words, is_static)
+            print_method_head(tree, mut p, signature, kind)
+            print_key(tree, mut p, key, is_computed)
+            if is_optional { put(mut p, "?") }
+            print_signature(tree, mut p, signature, ":")
+            end_line(mut p)
+        },
+        _ => {
+            print_first_modifiers(mut p, words, false)
+            print_node(tree, mut p, id)
+            end_line(mut p)
+        },
+    }
+}

@@ -1,0 +1,110 @@
+namespace lava.print
+
+// What of a node does not depend on where it stands in the source.
+priv fn plain(node: lava.Node) -> lava.Node.Data {
+    match node.data {
+        .RegExp { flags_start } => .RegExp { flags_start: flags_start - node.start },
+        .Instantiation { expression, arguments, .. } => .Instantiation { expression, arguments, types_start: 0 },
+        data => data,
+    }
+}
+
+// Without the ids, which follow the order of the parser.
+priv fn shape(tree: lava.Tree, id: lava.NodeId) -> str {
+    let out = std.bytes.Bytes.new()
+    let text = "${plain(tree.node(id))}"
+    let parts = text.split("raw: ")
+    for i in 0..parts.len() {
+        let part = std.bytes.of_str(parts[i])
+        let at: u64 = 0
+        while i > 0 && at < part.len() && std.text.is_ascii_digit(part[at]) { at += 1 }
+        out.push_bytes(part[at..])
+    }
+    out.push_bytes(tree.text(id) ?? b"")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn push_children(tree: lava.Tree, id: lava.NodeId, skips_empty: bool, mut out: Vec<lava.NodeId>) {
+    let from = out.len()
+    tree.children_into(id, mut out)
+    if !skips_empty { return }
+    let kept = [child for child in out.view_of()[from..] if !(tree.node(child).data is .Empty)]
+    out.truncate(from)
+    for child in kept { out.push(child) }
+}
+
+// Whether they are the same but for the order in which the parser made the nodes: in `async\n(b)` the name is first,
+// and in `async (b)` it is last. `skips_empty` leaves out each `;` that is a statement.
+pub fn is_same(a: lava.Tree, b: lava.Tree, skips_empty: bool = false) -> bool {
+    let left: Vec<lava.NodeId> = [a.root()]
+    let right: Vec<lava.NodeId> = [b.root()]
+    while left.len() > 0 && left.len() == right.len() {
+        let (x, y) = (left[left.len() - 1], right[right.len() - 1])
+        left.truncate(left.len() - 1)
+        right.truncate(right.len() - 1)
+        if shape(a, x) != shape(b, y) { return false }
+        push_children(a, x, skips_empty, mut left)
+        push_children(b, y, skips_empty, mut right)
+    }
+    left.len() == right.len()
+}
+
+/// How the trees of `a` and `b` differ, but for places. Both list their nodes in the order of the parser.
+pub fn difference(a: lava.Tree, b: lava.Tree) -> Option<str> {
+    let (count, other) = (a.nodes().len(), b.nodes().len())
+    for i in 0..std.num.min(count, other) {
+        let id: lava.NodeId = std.arena.Ordinal.of(i)
+        let (x, y) = (plain(a.node(id)), plain(b.node(id)))
+        if x != y { return .Some("node $i at ${a.node(id).start}: $x became $y") }
+        let (before, after) = (a.text(id) ?? b"", b.text(id) ?? b"")
+        if before != after {
+            let texts = "${std.text.from_utf8_lossy(before)} became ${std.text.from_utf8_lossy(after)}"
+            return .Some("node $i at ${a.node(id).start}: text $texts")
+        }
+    }
+    if count != other { return .Some("$count nodes became $other") }
+    if a.lists() != b.lists() { return .Some("the lists") }
+    .None
+}
+
+// Prints `tree`, reads that again, and prints it once more.
+priv fn problem(tree: lava.Tree, options: lava.Options, is_minified: bool) -> Option<str> {
+    let form = lava.PrintOptions { is_minified }
+    let printed = tree.print(form)
+    let code = printed.code.view_of()
+    let again = lava.parse(code, options) catch {
+        error => {
+            let from = error.at.to_u64() - std.num.min(error.at.to_u64(), 30)
+            let near = std.text.from_utf8_lossy(code[from..std.num.min(code.len(), error.at.to_u64() + 30)])
+            return .Some("${error.message(code)} at ${error.at}, near ${near.replace("\n", "~")}")
+        },
+    }
+    if difference(tree, again) is .Some(found) && !is_same(tree, again) { return .Some(found) }
+    if again.print(form).code.view_of() != code { return .Some("printed again it is not the same") }
+    .None
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let count: u64 = 0
+    let refused: u64 = 0
+    let wrong: Vec<str> = []
+    for line in std.sys.Fs.read_text("target/print/list.txt")?.lines() {
+        let parts = line.split(" ")
+        let source = std.sys.Fs.read(parts[2])?
+        let options = lava.trees.options_of(parts[2], parts[0], parts[1])
+        let tree = lava.parse(source, options) catch {
+            lava.Error { .. } => {
+                refused += 1
+                continue
+            },
+        }
+        count += 1
+        for is_minified in [false, true] {
+            let form = if is_minified { "minified" } else { "pretty" }
+            if problem(tree, options, is_minified) is .Some(found) { wrong.push("$line $form: $found") }
+        }
+    }
+    std.sys.write_text("target/print/wrong.txt", std.text.join(wrong, "\n"))?
+    std.sys.Stdio.write_out("$count files, $refused with an error, ${wrong.len()} wrong\n")?
+    if wrong.len() > 0 { 1 } else { 0 }
+}

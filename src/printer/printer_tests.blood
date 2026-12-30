@@ -1,0 +1,178 @@
+namespace lava
+
+priv const TYPED: Options = Options { goal: .Module, dialect: .TypeScript }
+
+priv fn text_of_print(printed: Printed) -> str { std.text.from_utf8_lossy(printed.code.view_of()) }
+
+priv fn minified(source: str, options: Options = Options {}) -> str {
+    let tree = parse(std.bytes.of_str(source), options) catch { error => return "${error.kind}" }
+    text_of_print(tree.print(PrintOptions { is_minified: true }))
+}
+
+priv fn pretty(source: str, options: Options = Options {}) -> str {
+    let tree = parse(std.bytes.of_str(source), options) catch { error => return "${error.kind}" }
+    text_of_print(tree.print())
+}
+
+priv fn erased(source: str, options: Options = TYPED) -> str {
+    let tree = parse(std.bytes.of_str(source), options) catch { error => return "${error.kind}" }
+    let printed = tree.print_javascript(PrintOptions { is_minified: true }) catch {
+        NotErasable { at } => return "not at $at",
+    }
+    text_of_print(printed)
+}
+
+test "tokens that would become another one stay apart" {
+    let cases: Vec<(str, str)> = [
+        ("a - -b", "a- -b;"),
+        ("a - --b", "a- --b;"),
+        ("a-- - b", "a-- -b;"),
+        ("a + +b", "a+ +b;"),
+        ("a - +b", "a-+b;"),
+        ("- -a", "- -a;"),
+        ("a / /b/", "a/ /b/;"),
+        ("/a/ / b", "/a/ /b;"),
+        ("/a/ in b", "/a/ in b;"),
+        ("/a/g in b", "/a/g in b;"),
+        ("1 .a", "1 .a;"),
+        ("1_0 .a", "1_0 .a;"),
+        ("1..a", "1..a;"),
+        ("1.5.a", "1.5.a;"),
+        ("0x1.a", "0x1.a;"),
+        ("a < !--b", "a<! --b;"),
+        ("typeof a", "typeof a;"),
+        ("typeof(a)", "typeof(a);"),
+        ("void 0", "void 0;"),
+        ("a in b", "a in b;"),
+        ("'a' in b", "'a'in b;"),
+        ("a ? .5 : 1", "a?.5:1;"),
+        ("var \\u0061 = 1", "var \\u0061=1;"),
+        ("var é", "var é;"),
+    ]
+    let wrong = ["$from: ${minified(from)}" for (from, to) in cases if minified(from) != to]
+    assert std.text.join(wrong, "\n") == ""
+    assert minified("a < <b/>", Options { has_jsx: true }) == "a< <b/>;"
+    assert minified("a! = b; a! == b", TYPED) == "a! =b;a! ==b;"
+}
+
+test "minified code keeps the semicolons that it needs" {
+    let cases: Vec<(str, str)> = [
+        ("a\nb", "a;b;"),
+        ("{ a; b; }", "{a;b}"),
+        ("if (a) b; else c", "if(a)b;else c;"),
+        ("if (a) { b } else { c }", "if(a){b}else{c}"),
+        ("if (a) ; else ;", "if(a);else;"),
+        ("while (a);", "while(a);"),
+        ("do a; while (b) c", "do a;while(b);c;"),
+        ("for (;;) ;", "for(;;);"),
+        ("switch (a) { case 1: b; default: c; }", "switch(a){case 1:b;default:c}"),
+        ("class A { a; b = 1; c() { } static d }", "class A{a;b=1;c(){}static d}"),
+        ("class A { get; a() { } }", "class A{get;a(){}}"),
+        ("function f() { return; }", "function f(){return}"),
+    ]
+    let wrong = ["$from: ${minified(from)}" for (from, to) in cases if minified(from) != to]
+    assert std.text.join(wrong, "\n") == ""
+}
+
+test "pretty code" {
+    let source = "if(a){b;c}else d;for(const x of y){};let o={a,b:1},p={\na(){},...c};x=>x;async(a,b)=>{}"
+    let first = "if (a) {\n  b;\n  c;\n} else d;\nfor (const x of y) {}\n;\n"
+    let second = "let o = { a, b: 1 }, p = {\n  a() {},\n  ...c\n};\n"
+    assert pretty(source) == "$first${second}(x) => x;\nasync (a, b) => {};\n"
+    assert pretty("") == ""
+}
+
+test "holes" {
+    assert minified("[,]; [, ,]; [a, ,]; [, a]; [a,]") == "[,];[,,];[a,,];[,a];[a];"
+}
+
+test "comments that tools read" {
+    assert minified("a = /* @__PURE__ */ b()") == "a=/* @__PURE__ */b();"
+    // A line comment may not swallow the call.
+    assert minified("return_ = // #__PURE__\n b()") == "return_=/* #__PURE__*/b();"
+    assert minified("a = /* @__PURE__ */\n  new b") == "a=/* @__PURE__ */new b();"
+    assert minified("import(/* webpackChunkName: 'a' */ 'b')") == "import(/* webpackChunkName: 'a' */'b');"
+    assert minified("a; // b\n/* c */ d /** e */") == "a;d;"
+    assert minified("/*! a */ b(/*! c */); d") == "/*! a */b();/*! c */d;"
+    assert minified("a //! b") == "a;//! b\n"
+    assert minified("#!/bin/a\nb") == "#!/bin/a\nb;"
+    let tree = parse(b"/*! a */ /* @__PURE__ */ b()")?
+    let bare = tree.print(PrintOptions { is_minified: true, has_comments: false })
+    assert text_of_print(bare) == "b();"
+}
+
+test "erased types" {
+    let cases: Vec<(str, str)> = [
+        ("let a: b = c as d", "let a=c;"),
+        ("function f<T>(this: T, a?: b, ...c: d[]): e { }", "function f(a,...c){}"),
+        ("type A = b; interface C { } declare let d: e; f", "f;"),
+        ("a!.b; a satisfies b; a<b>(c); new a<b>", "a.b;a;a(c);new a();"),
+        ("a?.<b>(c); a?.b!.c", "a?.(c);a?.b.c;"),
+        ("import type a from 'b'; import { type c, d } from 'e'", "import{d}from'e';"),
+        ("import { type a } from 'b'", "import{}from'b';"),
+        ("export type { a }; export { type b, c }; let b, c", "export{c};let b,c;"),
+        ("class A<T> extends B<T> implements C { private a: b; declare c: d }", "class A extends B{a}"),
+        ("class A { a?(): b; c(): d; c() { } }", "class A{c(){}}"),
+        ("abstract class A { abstract a(): b; abstract c: d; protected static readonly e = 1 }", "class A{static e=1}"),
+        // They would start a block, a function declaration and a directive.
+        ("a = () => <b>{ c: 1 }", "a=()=>({c:1});"),
+        ("<a>function () { }", "(function(){});"),
+        ("'use strict' as a", "('use strict');"),
+        ("if (a) b; else c as d", "if(a)b;else c;"),
+        ("namespace a { type b = c }", ""),
+        ("let a; enum b { }", "not at 7"),
+        ("namespace a { b }", "not at 0"),
+        ("namespace a { declare let b: c }", "not at 0"),
+        ("namespace a { declare namespace b { let c } }", ""),
+        ("class A { constructor(private b) { } }", "not at 22"),
+        ("import a = b.c", "not at 0"),
+        ("export = a", "not at 0"),
+    ]
+    let wrong = ["$from: ${erased(from)}" for (from, to) in cases if erased(from) != to]
+    assert std.text.join(wrong, "\n") == ""
+}
+
+test "the types of an arrow stay types next to JSX" {
+    let options = Options { has_jsx: true, ..TYPED }
+    assert minified("a = <T,>(b: T) => b", options) == "a=<T,>(b:T)=>b;"
+    assert minified("a = <T extends c>(b: T) => <d/>", options) == "a=<T extends c,>(b:T)=><d/>;"
+}
+
+test "a long chain is as shallow as a short one" {
+    let forms: [(str, str); 6] = [("a", " + b"), ("a", ".b"), ("a", "()"), ("a", "[0]"), ("a", ", b"), ("a", "`b`")]
+    for (first, next) in forms {
+        let code = "$first${std.text.repeat(next, 200_000)}"
+        assert minified(code) == "${code.replace(" ", "")};"
+    }
+    let type = "let a: b${std.text.repeat("[]", 200_000)}"
+    assert minified(type, TYPED) == "${type.replace(": ", ":")};"
+}
+
+test "code that is nested to the limit is not too deep to print" {
+    for form in NESTED {
+        let depth: u64 = 1
+        // The deepest that the parser takes, to within a tenth.
+        while !(error_of(nested(form, depth), .Script) is .Some(_)) && depth < 20_000 { depth += depth / 10 + 1 }
+        while error_of(nested(form, depth), .Script) is .Some(_) { depth -= depth / 10 + 1 }
+        let code = minified(nested(form, depth))
+        assert minified(code) == code
+    }
+}
+
+test "code with an error is printed as it was" {
+    let found = parse_recovering(b"a; let = ; b(; function f() { c d } e")
+    assert found.errors.len() > 0
+    let code = text_of_print(found.tree.print())
+    for name in ["a;", "function f()", "e;"] { assert code.contains(name) }
+}
+
+test "a source map" {
+    // The emoji takes two units of UTF-16.
+    let source = std.bytes.of_str("let a =\n  '😀' + b")
+    let tree = parse(source)?
+    let printed = tree.print(PrintOptions { is_minified: true, has_mappings: true })
+    assert text_of_print(printed) == "let a='😀'+b;"
+    let map = printed.source_map(tree, "a.js")
+    assert map.starts_with("{\"version\":3,\"sources\":[\"a.js\"],\"sourcesContent\":[\"let a =")
+    assert map.ends_with("\"names\":[],\"mappings\":\"AAAA,IAAI,EACF,KAAO\"}")
+}

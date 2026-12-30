@@ -17,4 +17,4 @@ run() {
 run check tools/check.sh
 run blood blood test . --release
 # Trees, tokens and TypeScript first: others read the files that they list.
-for name in stack tokens trees typescript modules values strip scopes recovery capi npm patterns verdicts; do run "$name" "tests/$name.sh"; done
+for name in stack tokens trees typescript modules values strip print erase source-maps scopes recovery capi npm patterns verdicts; do run "$name" "tests/$name.sh"; done

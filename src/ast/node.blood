@@ -146,7 +146,7 @@ pub enum Dialect {
 /// The syntax that a node stands for, with its fields. `has_escape` is true if the value differs from the source text
 /// because of escapes or, in a template, because of a CR. `Tree.text` returns the value.
 @repr(C, u8)
-@derive(Copy, Show, std.Name, std.EnumTag, Children)
+@derive(Copy, Eq, Show, std.Name, std.EnumTag, Children)
 pub enum Node.Data {
     Program { body: ListId, goal: Goal },
 
