@@ -1,0 +1,178 @@
+/// What an expression does besides giving a value.
+namespace lava
+
+// Below that an expression counts as one that does something, so that a long sum is not too deep.
+priv const DEEPEST_LOOK: u64 = 50
+
+// Whether evaluating it does nothing that other code can notice. `tree` is that of the source, or that with the
+// changes so far.
+priv fn is_pure(c: Compressor, tree: Tree, id: NodeId, depth: u64) -> bool {
+    if depth > DEEPEST_LOOK { return false }
+    let next = depth + 1
+    match data_of(tree, id) {
+        .Null | .True | .False | .Number { .. } | .BigInt | .String { .. } | .RegExp { .. }
+        | .FunctionExpression { .. } | .Arrow { .. } | .Hole => true,
+        .Parenthesized { expression } => is_pure(c, tree, expression, next),
+        .Reference { .. } => is_safe_name(c, id),
+        // With parts it calls their `toString`.
+        .Template { parts } => tree.list(parts).len() == 1,
+        .Unary { argument, operator } => match operator {
+            .Bang | .Void => is_pure(c, tree, argument, next),
+            .Typeof => is_global(c, argument) || is_pure(c, tree, argument, next),
+            .Minus | .Plus => data_of(tree, argument) is .Number { .. },
+            _ => false,
+        },
+        .Binary { left, right, operator } => {
+            let is_strict = operator is .StrictEqual | .StrictNotEqual
+            // Others may have a `valueOf`.
+            let type = type_in(tree, left)
+            let is_plain = type is .String | .Number | .Bool && type == type_in(tree, right)
+            let is_known = is_strict || (is_plain && !(operator is .In | .Instanceof))
+            is_known && is_pure(c, tree, left, next) && is_pure(c, tree, right, next)
+        },
+        .Logical { left, right, .. } => is_pure(c, tree, left, next) && is_pure(c, tree, right, next),
+        .Conditional { condition, consequent, alternate } =>
+            is_pure(c, tree, condition, next) && is_pure(c, tree, consequent, next)
+                && is_pure(c, tree, alternate, next),
+        .Sequence { expressions: items } | .Array { elements: items } | .Object { properties: items } =>
+            are_pure(c, tree, items, next),
+        .Property { value, is_computed: false, .. } => is_pure(c, tree, value, next),
+        .ObjectMethod { is_computed: false, .. } => true,
+        .ClassExpression { .. } => is_plain_class(c, tree, id, next),
+        .Call { arguments, .. } | .New { arguments, .. } =>
+            is_marked_pure(c, id) && are_pure(c, tree, arguments, next),
+        _ => false,
+    }
+}
+
+priv fn are_pure(c: Compressor, tree: Tree, list: ListId, depth: u64) -> bool {
+    for one in tree.list(list) { if !is_pure(c, tree, one, depth) { return false } }
+    true
+}
+
+// Whether reading the variable can not fail, as a `let` before its declaration does.
+priv fn is_safe_name(c: Compressor, id: NodeId) -> bool {
+    if c.has_with || id.index() >= c.before.nodes.len() { return false }
+    let .Some(found) = c.semantics.reference_of(c.before, id) else { return false }
+    let .Some(symbol) = c.semantics.references[found.index()].symbol else {
+        let text = c.before.text(id) ?? b""
+        return is_global(c, id) && (text == b"undefined" || text == b"NaN" || text == b"Infinity")
+    }
+    let found = c.semantics.symbols[symbol.index()]
+    if found.kind is .Parameter | .CatchParameter { return is_in_body(c, id, found.scope) }
+    found.kind is .Var | .Function | .FunctionName
+}
+
+// Whether `id` comes after the parameters of the function or `catch`. In `(a = b, b) => a` the `b` has no value yet.
+priv fn is_in_body(c: Compressor, id: NodeId, scope: ScopeId) -> bool {
+    let body = match data_of(c.before, c.semantics.scopes[scope.index()].node) {
+        .FunctionDeclaration { body, .. } | .FunctionExpression { body, .. } | .Arrow { body, .. }
+        | .Catch { body, .. } => body,
+        _ => return false,
+    }
+    start_of(c.before, id) >= start_of(c.before, body)
+}
+
+// A class whose declaration runs no code.
+priv fn is_plain_class(c: Compressor, tree: Tree, id: NodeId, depth: u64) -> bool {
+    let members = match data_of(tree, id) {
+        .ClassDeclaration { parent: .None, members, .. } | .ClassExpression { parent: .None, members, .. } => members,
+        _ => return false,
+    }
+    for one in tree.list(members) {
+        let is_plain = match data_of(tree, one) {
+            .Method { is_computed, .. } => !is_computed,
+            .Field { is_computed: true, .. } => false,
+            .Field { value: .Some(value), is_static: true, .. } => is_pure(c, tree, value, depth + 1),
+            .Field { .. } => true,
+            _ => false,
+        }
+        if !is_plain { return false }
+    }
+    true
+}
+
+// Whether `/* @__PURE__ */` stands before the call. In `/* @__PURE__ */ a().b()` it is about `a()`.
+priv fn is_marked_pure(c: Compressor, id: NodeId) -> bool {
+    if c.pure_calls.len() == 0 || id.index() >= c.before.nodes.len() { return false }
+    let start = start_of(c.before, id)
+    let at = c.pure_calls.view_of().partition_point { place => place < start }
+    if at == c.pure_calls.len() || c.pure_calls[at] != start { return false }
+    let part = id
+    loop {
+        part = match data_of(c.before, part) {
+            .Call { callee, .. } => without_parentheses(c.before, callee),
+            .Member { object, .. } | .Index { object, .. } => without_parentheses(c.before, object),
+            .New { .. } => return part == id,
+            _ => return true,
+        }
+        if data_of(c.before, part) is .Call { .. } | .New { .. } { return false }
+    }
+}
+
+// What is left of an expression whose value nobody needs, or `.None` if that is nothing.
+priv fn drop_value(mut c: Compressor, id: NodeId, depth: u64 = 0) -> Option<NodeId> {
+    let at = id
+    // `a && b && c` is as long as it likes.
+    while plain_data(c, at) is .Logical { left, right, .. } {
+        if !is_pure(c, c.tree, right, 0) { break }
+        at = left
+    }
+    if depth > DEEPEST_LOOK { return .Some(at) }
+    if is_pure(c, c.tree, at, 0) { return .None }
+    let inner = plain(c, at)
+    let next = depth + 1
+    match data_at(c, inner) {
+        .Unary { argument, operator: .Bang | .Void } => drop_value(mut c, argument, next),
+        .Binary { left, right, operator: .StrictEqual | .StrictNotEqual } => {
+            let first = drop_value(mut c, left, next)
+            let last = drop_value(mut c, right, next)
+            match (first, last) {
+                (.Some(one), .Some(other)) => .Some(add_sequence(mut c, one, other)),
+                (.Some(one), .None) => .Some(one),
+                (.None, rest) => rest,
+            }
+        },
+        .Logical { left, right, operator } => {
+            let right = drop_value(mut c, right, next) ?? right
+            change(mut c, inner, .Logical { left, right, operator })
+            .Some(at)
+        },
+        .Conditional { condition, consequent, alternate } => {
+            let first = drop_value(mut c, consequent, next)
+            let last = drop_value(mut c, alternate, next)
+            match (first, last) {
+                (.Some(one), .Some(other)) =>
+                    change(mut c, inner, .Conditional { condition, consequent: one, alternate: other }),
+                (.Some(one), .None) =>
+                    change(mut c, inner, .Logical { left: condition, right: one, operator: .AndAnd }),
+                (.None, .Some(other)) =>
+                    change(mut c, inner, .Logical { left: condition, right: other, operator: .OrOr }),
+                (.None, .None) => return drop_value(mut c, condition, next),
+            }
+            .Some(at)
+        },
+        .Sequence { expressions } => {
+            let items: Vec<NodeId> = []
+            for one in tree_items(c, expressions) {
+                if drop_value(mut c, one, next) is .Some(rest) { push_expressions(c, rest, mut items) }
+            }
+            if items.len() == 0 { return .None }
+            if items.len() == 1 { return .Some(items[0]) }
+            let expressions = push_run(mut c.tree, items.view_of())
+            change(mut c, inner, .Sequence { expressions })
+            .Some(at)
+        },
+        .Call { arguments, .. } | .New { arguments, .. } if is_marked_pure(c, inner) => {
+            let items = tree_items(c, arguments)
+            if items.view_of().any({ one => data_at(c, one) is .Spread { .. } }) { return .Some(at) }
+            let rest: Option<NodeId> = .None
+            for one in items {
+                let .Some(effect) = drop_value(mut c, one, next) else { continue }
+                rest = .Some(if rest is .Some(before) { add_sequence(mut c, before, effect) } else { effect })
+            }
+            rest
+        },
+        _ => .Some(at),
+    }
+}

@@ -76,13 +76,16 @@ printed.code // function area(e,t){return e*t}
 
 It takes JavaScript only. Exports, the globals of a script, and all that `eval` or `with` can see keep their names.
 
-`tree.print_compressed()` shortens expressions and statements too:
+`tree.print_compressed()` shortens expressions and statements too, and drops code that never runs and variables that
+nothing reads:
 
 ```blood
 let tree = lava.parse(b"function first(list) { if (list.length === 0) { return undefined } return list[0] }")?
 let printed = tree.print_compressed(lava.analyze(tree)?)
 printed.code // function first(e){return e.length===0?void 0:e[0]}
 ```
+
+A call after `/* @__PURE__ */` goes if nothing needs its result. Functions are not inlined.
 
 [examples/globals.blood](examples/globals.blood) reads a file and prints errors. The node types are in
 [src/ast/node.blood](src/ast/node.blood).

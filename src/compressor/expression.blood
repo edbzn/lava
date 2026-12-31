@@ -52,7 +52,9 @@ priv fn visit_unary(mut c: Compressor, id: NodeId) {
     if operator != .Bang { return }
     simplify_condition(mut c, argument)
     let inner = plain(c, argument)
-    if bool_at(c, inner) is .Some(value) { return write_bool(mut c, id, !value) }
+    // `!0` and `!1` stay, and `!!0` is `!1`.
+    if data_at(c, inner) is .Number { value } && (value.to_f64() == 0.0 || value.to_f64() == 1.0) { return }
+    if truth_at(c, inner) is .Some(value) { return write_bool(mut c, id, !value) }
     match data_at(c, inner) {
         .Binary { left, right, operator: equality } => if opposite_of(equality) is .Some(other) {
             change(mut c, inner, .Binary { left, right, operator: other })
@@ -87,8 +89,11 @@ priv enum ValueType {
 
 priv fn is_bool(c: Compressor, id: NodeId) -> bool { type_at(c, id) == .Bool }
 
-priv fn type_at(c: Compressor, id: NodeId) -> ValueType {
-    match plain_data(c, id) {
+@inline
+priv fn type_at(c: Compressor, id: NodeId) -> ValueType { type_in(c.tree, id) }
+
+priv fn type_in(tree: Tree, id: NodeId) -> ValueType {
+    match inner_data(tree, id) {
         .Null => .Null,
         .Number { .. } => .Number,
         .String { .. } | .Template { .. } => .String,
@@ -105,27 +110,30 @@ priv fn type_at(c: Compressor, id: NodeId) -> ValueType {
             | .Instanceof => .Bool,
             .Plus => {
                 // The left one first would take as many steps as a sum is long, at each of its operators.
-                if plain_data(c, right) is .String { .. } | .Template { .. } { return .String }
-                if plain_data(c, left) is .String { .. } | .Template { .. } { .String } else { .Other }
+                if inner_data(tree, right) is .String { .. } | .Template { .. } { return .String }
+                if inner_data(tree, left) is .String { .. } | .Template { .. } { .String } else { .Other }
             },
             _ => .Other,
         },
         .Logical { left, right, operator: .AndAnd | .OrOr } => {
-            let type = type_at(c, right)
+            let type = type_in(tree, right)
             // Again without a look at a long left one.
-            let is_same = type == .Bool && is_short_bool(c, left)
+            let is_same = type == .Bool && is_short_bool(tree, left)
             if is_same { .Bool } else { .Other }
         },
         _ => .Other,
     }
 }
 
-priv fn is_short_bool(c: Compressor, id: NodeId) -> bool {
-    match plain_data(c, id) {
+priv fn is_short_bool(tree: Tree, id: NodeId) -> bool {
+    match inner_data(tree, id) {
         .Logical { .. } => false,
-        _ => type_at(c, id) == .Bool,
+        _ => type_in(tree, id) == .Bool,
     }
 }
+
+@inline
+priv fn inner_data(tree: Tree, id: NodeId) -> Node.Data { data_of(tree, without_parentheses(tree, id)) }
 
 priv fn visit_binary(mut c: Compressor, id: NodeId) {
     let .Binary { left, right, operator } = data_at(c, id) else { return }
@@ -155,10 +163,18 @@ priv fn compare_typeof(mut c: Compressor, id: NodeId, left: NodeId, right: NodeI
 // `a = a + b` is `a += b`.
 priv fn visit_assignment(mut c: Compressor, id: NodeId) {
     let .Assignment { target, value, operator: .Assign } = data_at(c, id) else { return }
+    if is_unread(c, target) { return stand_for(mut c, id, value) }
     let .Binary { left, right, operator } = plain_data(c, value) else { return }
     let .Some(joined) = assignment_of(operator) else { return }
     if !(data_at(c, target) is .Reference { .. }) || !is_same_variable(c, target, left) { return }
     change(mut c, id, .Assignment { target, value: right, operator: joined })
+}
+
+// Whether nothing reads the variable that `target` is.
+priv fn is_unread(c: Compressor, target: NodeId) -> bool {
+    if !(data_at(c, target) is .Reference { .. }) { return false }
+    let .Some(symbol) = variable_at(c, target) else { return false }
+    !c.is_used[symbol.index()] && c.semantics.symbols[symbol.index()].kind == .Var
 }
 
 priv fn assignment_of(operator: Token.Kind) -> Option<Token.Kind> {
@@ -257,6 +273,10 @@ priv fn is_negated(c: Compressor, id: NodeId) -> bool {
 priv fn visit_conditional(mut c: Compressor, id: NodeId) {
     let .Conditional { condition, .. } = data_at(c, id) else { return }
     simplify_condition(mut c, condition)
+    if truth_at(c, condition) is .Some(is_true) {
+        let .Conditional { consequent, alternate, .. } = data_at(c, id) else { return }
+        return stand_for(mut c, id, if is_true { consequent } else { alternate })
+    }
     if is_negated(c, condition) {
         let .Conditional { consequent, alternate, .. } = data_at(c, id) else { return }
         condition = negate(mut c, condition)

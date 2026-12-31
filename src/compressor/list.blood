@@ -17,7 +17,11 @@ priv struct Joined {
 
 priv fn compress_list(mut c: Compressor, list: ListId, end: ListEnd) -> ListId {
     let items: Vec<NodeId> = []
-    for id in tree_items(c, list) { push_statement(mut c, id, mut items) }
+    let is_reached = true
+    for id in tree_items(c, list) {
+        if is_reached { push_statement(mut c, id, mut items) } else { push_unreached(mut c, id, mut items) }
+        if is_reached && items.len() > 0 { is_reached = !ends_in_jump(c, items[items.len() - 1]) }
+    }
     let joined = Joined {}
     for id in items { join_statement(mut c, id, mut joined) }
     close_joined(mut c, mut joined)
@@ -30,6 +34,10 @@ priv fn compress_list(mut c: Compressor, list: ListId, end: ListEnd) -> ListId {
 priv fn push_statement(mut c: Compressor, id: NodeId, mut out: Vec<NodeId>) {
     match data_at(c, id) {
         .Empty => (),
+        .FunctionDeclaration { name: .Some(name), .. } => if !is_unused(c, name) { out.push(id) },
+        .ClassDeclaration { name: .Some(name), .. } =>
+            if !is_unused(c, name) || !is_plain_class(c, c.before, id, 0) { out.push(id) },
+        .Variables { .. } => push_variables(mut c, id, mut out),
         .Block { body, has_lexical_declaration: false } =>
             for one in tree_items(c, body) { push_statement(mut c, one, mut out) },
         .If { condition, consequent, alternate: .Some(other) } => {

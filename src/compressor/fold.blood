@@ -1,0 +1,173 @@
+/// Expressions whose value is known.
+namespace lava
+
+// Whether a constant counts as true.
+priv fn truth_at(c: Compressor, id: NodeId) -> Option<bool> {
+    let inner = plain(c, id)
+    match data_at(c, inner) {
+        .Null => .Some(false),
+        .Number { value } => .Some(value.to_f64() != 0.0 && !std.f64.is_nan(value.to_f64())),
+        .String { .. } => .Some((c.tree.text(inner) ?? b"").len() > 0),
+        .Unary { argument, operator: .Void } =>
+            if plain_data(c, argument) is .Number { .. } { .Some(false) } else { .None },
+        .FunctionExpression { .. } | .Arrow { .. } => .Some(true),
+        _ => bool_at(c, inner),
+    }
+}
+
+// Of `-1` too.
+priv fn number_at(c: Compressor, id: NodeId) -> Option<f64> {
+    match plain_data(c, id) {
+        .Number { value } => .Some(value.to_f64()),
+        .Unary { argument, operator: .Minus } =>
+            if plain_data(c, argument) is .Number { value } { .Some(-value.to_f64()) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn fold_binary(mut c: Compressor, id: NodeId) -> bool {
+    let .Binary { left, right, operator } = data_at(c, id) else { return false }
+    if fold_equality(c, left, right, operator) is .Some(value) {
+        write_bool(mut c, id, value)
+        return true
+    }
+    if operator == .Plus && plain_data(c, right) is .String { .. } { return join_strings(mut c, id, left, right) }
+    let .Some(a) = number_at(c, left) else { return false }
+    let .Some(b) = number_at(c, right) else { return false }
+    let .Some(result) = calculate(a, b, operator) else { return false }
+    // `NaN`, `Infinity` and `-0` have no literal.
+    let is_literal = std.f64.is_finite(result) && !(result == 0.0 && result.to_bits() != 0)
+    if !is_literal { return false }
+    // `1 / 3` is shorter than its value.
+    let text_len = short_number(std.f64.max(result, -result)).len() + (if result < 0.0 { 1u64 } else { 0u64 })
+    let limit = number_len(a) + number_len(b) + operator.name().len()
+    if text_len > limit { return false }
+    if result < 0.0 {
+        let argument = add_number(mut c, id, -result)
+        change(mut c, id, .Unary { argument, operator: .Minus })
+    } else {
+        let number = add_number(mut c, id, result)
+        change(mut c, id, data_at(c, number))
+        // The text of the source is that of the sum.
+        let start = start_of(c.tree, id)
+        c.tree.nodes[id.index()].end = start
+    }
+    true
+}
+
+priv fn number_len(value: f64) -> u64 {
+    short_number(std.f64.max(value, -value)).len() + (if value < 0.0 { 1u64 } else { 0u64 })
+}
+
+priv fn calculate(a: f64, b: f64, operator: Token.Kind) -> Option<f64> {
+    match operator {
+        .Plus => .Some(a + b),
+        .Minus => .Some(a - b),
+        .Star => .Some(a * b),
+        .Slash => .Some(a / b),
+        .Percent => .Some(a % b),
+        .Ampersand | .Bar | .Caret | .ShiftLeft | .ShiftRight | .ShiftRightUnsigned => {
+            let .Some(x) = small_int(a) else { return .None }
+            let .Some(y) = small_int(b) else { return .None }
+            int_bits(x, y, operator)
+        },
+        _ => .None,
+    }
+}
+
+// Others have to be cut to 32 bits first: https://tc39.es/ecma262/#sec-toint32
+priv fn small_int(value: f64) -> Option<i64> {
+    let is_small = value >= -2147483648.0 && value <= 2147483647.0 && std.f64.trunc(value) == value
+    if is_small { .Some(value.to_i64()) } else { .None }
+}
+
+priv fn int_bits(x: i64, y: i64, operator: Token.Kind) -> Option<f64> {
+    // The bits of a number below zero, as of one with 32 bits.
+    let a = (x & 0xFFFFFFFF).to_u64()
+    let b = (y & 0xFFFFFFFF).to_u64()
+    let shift = b & 31
+    let bits = match operator {
+        .Ampersand => a & b,
+        .Bar => a | b,
+        .Caret => a ^ b,
+        .ShiftLeft => (a << shift) & 0xFFFFFFFF,
+        .ShiftRightUnsigned => return .Some((a >> shift).to_f64()),
+        .ShiftRight => {
+            let sign = if x < 0 { 0xFFFFFFFFu64 << 32 } else { 0u64 }
+            ((sign | a) >> shift) & 0xFFFFFFFF
+        },
+        _ => return .None,
+    }
+    .Some(if bits >= 0x80000000 { (bits.to_i64() - 0x100000000).to_f64() } else { bits.to_f64() })
+}
+
+// `"a" == "b"`, where both are of one type.
+priv fn fold_equality(c: Compressor, left: NodeId, right: NodeId, operator: Token.Kind) -> Option<bool> {
+    let is_equal = operator is .Equal | .StrictEqual
+    if !is_equal && !(operator is .NotEqual | .StrictNotEqual) { return .None }
+    let (x, y) = (plain(c, left), plain(c, right))
+    let are_same = match (data_at(c, x), data_at(c, y)) {
+        (.String { .. }, .String { .. }) => (c.tree.text(x) ?? b"") == (c.tree.text(y) ?? b""),
+        (.Number { value: a }, .Number { value: b }) => a.to_f64() == b.to_f64(),
+        (.Null, .Null) => true,
+        _ => {
+            let .Some(a) = bool_at(c, x) else { return .None }
+            let .Some(b) = bool_at(c, y) else { return .None }
+            a == b
+        },
+    }
+    .Some(are_same == is_equal)
+}
+
+// `"a" + "b"`, and `a + "b" + "c"`, which is a string from the first `+` on.
+priv fn join_strings(mut c: Compressor, id: NodeId, left: NodeId, right: NodeId) -> bool {
+    let first = plain(c, left)
+    if data_at(c, first) is .String { .. } {
+        let .Some(both) = add_joined(mut c, first, plain(c, right)) else { return false }
+        stand_for(mut c, id, both)
+        return true
+    }
+    let .Binary { left: start, right: middle, operator: .Plus } = data_at(c, first) else { return false }
+    if !(plain_data(c, middle) is .String { .. }) { return false }
+    let .Some(both) = add_joined(mut c, plain(c, middle), plain(c, right)) else { return false }
+    change(mut c, id, .Binary { left: start, right: both, operator: .Plus })
+    true
+}
+
+priv fn add_joined(mut c: Compressor, left: NodeId, right: NodeId) -> Option<NodeId> {
+    let text = (c.tree.text(right) ?? b"").to_vec()
+    let before = c.tree.text(left) ?? b""
+    // Two halves of one letter would have to become that letter.
+    let count = before.len()
+    let ends_open = count >= 3 && before[count - 3] == 0xED && before[count - 2] >= 0xA0
+    if ends_open && text.len() > 0 && text[0] == 0xED { return .None }
+    // The one that was made last can grow, so that a long sum is not copied at each `+`.
+    let last = c.tree.texts.all.len()
+    let is_last = last > 0 && start_of(c.tree, left).to_u64() > c.tree.source.len()
+        && c.tree.texts.all[last - 1].start == start_of(c.tree, left)
+    if is_last {
+        c.tree.texts.bytes.push_bytes(text.view_of())
+        c.tree.texts.all[last - 1].end = c.tree.texts.bytes.len().to_u32()
+        return .Some(left)
+    }
+    let both = before.to_vec()
+    for b in text { both.push(b) }
+    .Some(add_string(mut c, both.view_of()))
+}
+
+// `a && b`, `a || b` or `a ?? b` where `a` is a constant.
+priv fn fold_logical(mut c: Compressor, id: NodeId) {
+    let .Logical { left, right, operator } = data_at(c, id) else { return }
+    let is_left = match operator {
+        .Coalesce => {
+            let type = type_at(c, left)
+            if type == .Other || !is_pure(c, c.tree, left, 0) { return }
+            type != .Null && type != .Undefined
+        },
+        _ => {
+            let .Some(is_true) = truth_at(c, left) else { return }
+            is_true == (operator == .OrOr)
+        },
+    }
+    stand_for(mut c, id, if is_left { left } else { right })
+}

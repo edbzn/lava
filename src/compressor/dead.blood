@@ -1,0 +1,135 @@
+/// Code that never runs, and declarations that nobody needs.
+namespace lava
+
+// Adds the names that the `var`s of code that never runs declare. False if a function in it declares one too, so that
+// the code has to stay.
+// https://tc39.es/ecma262/#sec-static-semantics-vardeclarednames
+priv fn collect_vars(c: Compressor, id: NodeId, mut names: Vec<NodeId>) -> bool {
+    let open: Vec<NodeId> = [id]
+    while open.len() > 0 {
+        let at = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        match data_at(c, at) {
+            .FunctionExpression { .. } | .Arrow { .. } | .ClassExpression { .. } | .ClassDeclaration { .. }
+            | .Reference { .. } => (),
+            .FunctionDeclaration { name, .. } => {
+                let .Some(binding) = name else { return false }
+                let symbol = c.semantics.symbols[c.semantics.links[binding.index()].to_u64()]
+                if symbol.hoisted is .Some(_) { return false }
+                // Then it is a function of the list itself, or one that only its block sees.
+                if at == id { return false }
+            },
+            .Labeled { body, .. } => {
+                if declares_in_block(c, body) { return false }
+                open.push(body)
+            },
+            .Variables { declarators, kind: .Var } => for one in c.tree.list(declarators) {
+                if data_at(c, one) is .Declarator { target, .. } { collect_names(c, target, mut names) }
+            },
+            _ => c.tree.children_into(at, mut open),
+        }
+    }
+    true
+}
+
+priv fn collect_names(c: Compressor, target: NodeId, mut names: Vec<NodeId>) {
+    let open: Vec<NodeId> = [target]
+    while open.len() > 0 {
+        let at = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        match data_at(c, at) {
+            .Binding { .. } => if !is_unused(c, at) { names.push(at) },
+            .Default { target: inner, .. } => open.push(inner),
+            .PatternProperty { value, .. } => open.push(value),
+            .ArrayPattern { .. } | .ObjectPattern { .. } | .Rest { .. } => c.tree.children_into(at, mut open),
+            _ => (),
+        }
+    }
+}
+
+// `var a, b` for the names, or `.None` without any.
+priv fn declare_names(mut c: Compressor, at: NodeId, names: [NodeId]) -> Option<NodeId> {
+    if names.len() == 0 { return .None }
+    let items: Vec<NodeId> = []
+    for name in names { items.push(add_node(mut c, name, .Declarator { target: name, value: .None })) }
+    let declarators = push_run(mut c.tree, items.view_of())
+    .Some(add_node(mut c, at, .Variables { declarators, kind: .Var }))
+}
+
+// Adds what has to stay of a statement that comes after a jump.
+priv fn push_unreached(mut c: Compressor, id: NodeId, mut out: Vec<NodeId>) {
+    match data_at(c, id) {
+        .FunctionDeclaration { .. } => return push_statement(mut c, id, mut out),
+        // Functions that run may see that they have no value yet.
+        .Variables { kind, .. } if kind != .Var => return out.push(id),
+        .ClassDeclaration { .. } | .Decorated { .. } | .Import { .. } | .ExportDeclaration { .. }
+        | .ExportDefault { .. } | .ExportNames { .. } | .ExportAll { .. } => return out.push(id),
+        _ => (),
+    }
+    let names: Vec<NodeId> = []
+    if !collect_vars(c, id, mut names) { return push_statement(mut c, id, mut out) }
+    if declare_names(mut c, id, names.view_of()) is .Some(variables) { out.push(variables) }
+}
+
+// An `if` with a constant becomes the branch that runs.
+priv fn fold_if(mut c: Compressor, id: NodeId) -> bool {
+    let .If { condition, consequent, alternate } = data_at(c, id) else { return false }
+    let .Some(is_true) = truth_at(c, condition) else { return false }
+    let (kept, gone) = if is_true { (Option.Some(consequent), alternate) } else { (alternate, Option.Some(consequent)) }
+    if kept is .Some(branch) && data_at(c, branch) is .FunctionDeclaration { .. } { return false }
+    let items: Vec<NodeId> = []
+    if gone is .Some(branch) {
+        let names: Vec<NodeId> = []
+        if !collect_vars(c, branch, mut names) { return false }
+        if declare_names(mut c, branch, names.view_of()) is .Some(variables) { items.push(variables) }
+    }
+    if kept is .Some(branch) { items.push(branch) }
+    let body = push_run(mut c.tree, items.view_of())
+    change(mut c, id, .Block { body, has_lexical_declaration: false })
+    settle(mut c, id)
+    true
+}
+
+// Adds a `var`, `let` or `const` without the variables that nothing reads. What their values do stays.
+priv fn push_variables(mut c: Compressor, id: NodeId, mut out: Vec<NodeId>) {
+    let .Variables { declarators, kind } = data_at(c, id) else { return }
+    let has_unused = kind is .Var | .Let | .Const && c.tree.list(declarators).any({
+        one => data_at(c, one) is .Declarator { target, .. } && is_unused(c, target)
+    })
+    if !has_unused { return out.push(id) }
+    let kept: Vec<NodeId> = []
+    // What has to run before the next value.
+    let effect: Option<NodeId> = .None
+    for one in tree_items(c, declarators) {
+        let .Declarator { target, value } = data_at(c, one) else { continue }
+        if is_unused(c, target) {
+            let .Some(expression) = value else { continue }
+            // `find_usage` counted on that.
+            if is_pure(c, c.before, expression, 0) { continue }
+            let .Some(rest) = drop_value(mut c, expression) else { continue }
+            effect = .Some(if effect is .Some(before) { add_sequence(mut c, before, rest) } else { rest })
+            continue
+        }
+        // Even without a value a `let` does something: before it, reading the variable fails.
+        if effect is .Some(before) && (value is .Some(_) || kind != .Var) {
+            if kept.len() > 0 && value is .Some(expression) && !takes_name(c, expression) {
+                let both = add_sequence(mut c, before, expression)
+                change(mut c, one, .Declarator { target, value: .Some(both) })
+            } else {
+                push_kept(mut c, id, mut kept, kind, mut out)
+                out.push(add_node(mut c, one, .ExpressionStatement { expression: before }))
+            }
+            effect = .None
+        }
+        kept.push(one)
+    }
+    push_kept(mut c, id, mut kept, kind, mut out)
+    if effect is .Some(expression) { out.push(add_node(mut c, id, .ExpressionStatement { expression })) }
+}
+
+priv fn push_kept(mut c: Compressor, at: NodeId, mut kept: Vec<NodeId>, kind: VariableKind, mut out: Vec<NodeId>) {
+    if kept.len() == 0 { return }
+    let declarators = push_run(mut c.tree, kept.view_of())
+    out.push(add_node(mut c, at, .Variables { declarators, kind }))
+    kept.clear()
+}

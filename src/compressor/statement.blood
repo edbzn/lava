@@ -24,7 +24,10 @@ priv fn visit_statement(mut c: Compressor, id: NodeId) {
         },
         .Block { body, has_lexical_declaration } => {
             let body = compress_list(mut c, body, .Other)
-            change(mut c, id, .Block { body, has_lexical_declaration })
+            // Nothing may use what it declared.
+            let still_declares = has_lexical_declaration
+                && c.tree.list(body).any({ one => declares_in_block(c, one) })
+            change(mut c, id, .Block { body, has_lexical_declaration: still_declares })
         },
         .StaticBlock { body } => {
             let body = compress_list(mut c, body, .Other)
@@ -33,6 +36,10 @@ priv fn visit_statement(mut c: Compressor, id: NodeId) {
         .Case { condition, body } => {
             let body = compress_list(mut c, body, .Other)
             change(mut c, id, .Case { condition, body })
+        },
+        .ExpressionStatement { expression } => {
+            let rest = drop_value(mut c, expression)
+            change(mut c, id, if rest is .Some(effect) { .ExpressionStatement { expression: effect } } else { .Empty })
         },
         .Switch { cases, .. } => end_switch(mut c, cases),
         .If { .. } => visit_if(mut c, id),
@@ -49,16 +56,23 @@ priv fn visit_statement(mut c: Compressor, id: NodeId) {
         .ForClauses { .. } => visit_clauses(mut c, id),
         .For { body, .. } | .ForIn { body, .. } | .ForOf { body, .. } | .ForAwait { body, .. } =>
             settle_loop(mut c, body),
-        .Labeled { body, .. } | .With { body, .. } => settle(mut c, body),
+        .Labeled { body, is_used, .. } => {
+            settle(mut c, body)
+            if !is_used && !(data_at(c, body) is .FunctionDeclaration { .. }) { change(mut c, id, data_at(c, body)) }
+        },
+        .With { body, .. } => settle(mut c, body),
         _ => (),
     }
 }
 
 priv fn visit_clauses(mut c: Compressor, id: NodeId) {
     let .ForClauses { init, condition, update } = data_at(c, id) else { return }
+    if init is .Some(first) && !(data_at(c, first) is .Variables { .. }) { init = drop_value(mut c, first) }
+    if update is .Some(step) { update = drop_value(mut c, step) }
+    change(mut c, id, .ForClauses { init, condition, update })
     let .Some(check) = condition else { return }
     simplify_condition(mut c, check)
-    if bool_at(c, check) != .Some(true) { return }
+    if truth_at(c, check) != .Some(true) { return }
     change(mut c, id, .ForClauses { init, condition: .None, update })
 }
 
@@ -104,9 +118,12 @@ priv fn visit_if(mut c: Compressor, id: NodeId) {
         if data_at(c, other) is .Empty { alternate = .None }
     }
     simplify_condition(mut c, condition)
+    change(mut c, id, .If { condition, consequent, alternate })
+    if fold_if(mut c, id) { return }
     if data_at(c, consequent) is .Empty {
         let .Some(other) = alternate else {
-            return change(mut c, id, .ExpressionStatement { expression: condition })
+            change(mut c, id, .ExpressionStatement { expression: condition })
+            return visit_statement(mut c, id)
         }
         condition = negate(mut c, condition)
         consequent = other

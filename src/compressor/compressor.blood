@@ -16,6 +16,12 @@ priv struct Compressor {
     has_jsx: bool = false,
     // There `return undefined` waits for its value, and `return` does not.
     has_async_generator: bool = false,
+    // Others see what it declares outside functions.
+    is_script: bool = false,
+    // By symbol: see `Usage`.
+    is_used: Vec<bool> = [],
+    // See `pure_starts`.
+    pure_calls: Vec<u32> = [],
     // By scope, whether a direct `eval` in it or around it may declare more names.
     sees_eval: Vec<bool> = [],
 }
@@ -23,7 +29,8 @@ priv struct Compressor {
 /// Like `Tree.print_mangled`, but shortens expressions and statements too. The code is always minified. It does the
 /// same as before, with these exceptions:
 ///
-/// - the `name`, `length` and text of functions may change
+/// - the `name` and text of functions may change
+/// - a call after `/* @__PURE__ */` goes if nothing needs its result
 /// - the value of a script as a whole, which only `eval` and the like return
 pub fn Tree.print_compressed(
     tree: Tree,
@@ -33,7 +40,9 @@ pub fn Tree.print_compressed(
     requires tree.dialect == .JavaScript && semantics.links.len() == tree.nodes.len()
 {
     let after = compress(tree, semantics)
-    let short = short_names(tree, semantics, live_nodes(after))
+    let live = live_nodes(after)
+    drop_comments(mut after, tree, live.view_of())
+    let short = short_names(tree, semantics, live)
     // The nodes that are new have no names.
     while short.links.len() < after.nodes.len() { short.links.push(0) }
     let printer = print_program(after, PrintOptions { is_minified: true, ..options }, false, move short, true)
@@ -55,6 +64,7 @@ priv fn compress(tree: Tree, semantics: Semantics) -> Tree from { tree } {
         },
         before: tree,
         semantics,
+        is_script: data_of(tree, tree.root()) is .Program { goal: .Script, .. },
     }
     for node in tree.nodes() {
         if node.data is .With { .. } { c.has_with = true }
@@ -65,6 +75,8 @@ priv fn compress(tree: Tree, semantics: Semantics) -> Tree from { tree } {
         let is_seen = scope.parent is .Some(parent) && c.sees_eval[parent.index()]
         c.sees_eval.push(is_seen || scope.has_direct_eval)
     }
+    c.pure_calls = pure_starts(tree)
+    find_usage(mut c)
     for i in 0..tree.nodes.len() { visit(mut c, node_id(i)) }
     // The root is the last node.
     let root = tree.nodes[tree.root().index()]
@@ -84,6 +96,35 @@ priv fn live_nodes(tree: Tree) -> Vec<bool> {
         tree.children_into(id, mut open)
     }
     live
+}
+
+// Without each `/* @__PURE__ */` whose call is gone: in `/* @__PURE__ */ a(b())` it is not about `b()`.
+priv fn drop_comments(mut after: Tree, before: Tree, live: [bool]) {
+    let starts = pure_starts(before)
+    if starts.len() == 0 { return }
+    let has_live = Vec.filled(starts.len(), false)
+    let has_gone = Vec.filled(starts.len(), false)
+    for i in 0..before.nodes.len() {
+        let node = before.nodes[i]
+        if !(node.data is .Call { .. } | .New { .. }) { continue }
+        let at = starts.view_of().partition_point { place => place < node.start }
+        if at == starts.len() || starts[at] != node.start { continue }
+        if live[i] { has_live[at] = true } else { has_gone[at] = true }
+    }
+    let kept: Vec<Comment> = []
+    for comment in before.comments {
+        if comment.content == .Pure {
+            let at = starts.view_of().partition_point { place => place < comment.attached_to }
+            if has_gone[at] && !has_live[at] { continue }
+        }
+        kept.push(comment)
+    }
+    after.comments = kept
+}
+
+// Where the calls start that have `/* @__PURE__ */` before them, in order.
+priv fn pure_starts(tree: Tree) -> Vec<u32> {
+    [comment.attached_to for comment in tree.comments if comment.content == .Pure]
 }
 
 @inline
@@ -147,15 +188,25 @@ priv fn visit(mut c: Compressor, id: NodeId) {
         .False => write_bool(mut c, id, false),
         .Reference { access: .Read, .. } => visit_reference(mut c, id),
         .Unary { .. } => visit_unary(mut c, id),
-        .Binary { .. } => visit_binary(mut c, id),
+        .Binary { .. } => if !fold_binary(mut c, id) { visit_binary(mut c, id) },
+        .Logical { .. } => fold_logical(mut c, id),
         .Assignment { .. } => visit_assignment(mut c, id),
         .Conditional { .. } => visit_conditional(mut c, id),
         .Sequence { expressions } => {
             let items: Vec<NodeId> = []
-            for one in tree_items(c, expressions) { push_expressions(c, one, mut items) }
+            let all = tree_items(c, expressions)
+            for one in all.view_of()[0..all.len() - 1] {
+                if drop_value(mut c, one) is .Some(effect) { push_expressions(c, effect, mut items) }
+            }
+            push_expressions(c, all[all.len() - 1], mut items)
+            if items.len() == 1 { return stand_for(mut c, id, items[0]) }
             let expressions = push_run(mut c.tree, items.view_of())
             change(mut c, id, .Sequence { expressions })
         },
+        .FunctionExpression { name: .Some(name), signature, body } =>
+            if is_unused(c, name) { change(mut c, id, .FunctionExpression { name: .None, signature, body }) },
+        .ClassExpression { name: .Some(name), parent, members } =>
+            if is_unused(c, name) { change(mut c, id, .ClassExpression { name: .None, parent, members }) },
         .Call { callee, .. } => keep_value(mut c, callee),
         .TaggedTemplate { tag, .. } => keep_value(mut c, tag),
         .Index { object, index, is_optional } => {

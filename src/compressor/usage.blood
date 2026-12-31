@@ -1,0 +1,174 @@
+/// Which variables nothing reads. A function that only unused functions call is unused too.
+namespace lava
+
+// A read of `symbol` from the code of a declaration, and the next one from there.
+@derive(Copy)
+priv struct Read {
+    symbol: u32,
+    next: u32,
+}
+
+// The code of a declaration that goes away if its variable is unused, and where it starts.
+@derive(Copy)
+priv struct OpenDeclaration {
+    start: u32,
+    symbol: u32,
+}
+
+priv struct Usage {
+    // By symbol, whether it is needed. Empty if nothing may go.
+    is_used: Vec<bool> = [],
+    // By symbol, the first of the `reads` in its declaration, or `NO_LINK`.
+    first_reads: Vec<u32> = [],
+    reads: Vec<Read> = [],
+    // Those that are known to be used, and whose reads are not followed yet.
+    found: Vec<u32> = [],
+}
+
+// What is known of a node before it is reached, as its parent comes first.
+// The name of a declaration that can go.
+priv const IS_LOOSE_NAME: u8 = 1
+// The `a` of `a = b`.
+priv const IS_WRITTEN: u8 = 2
+// A statement that is not in a list, such as the declaration of an `export` or the body of a loop. If it declares
+// something it stays.
+priv const IS_FIXED: u8 = 4
+
+@inline
+priv fn use_symbol(mut usage: Usage, symbol: u64) {
+    if usage.is_used[symbol] { return }
+    usage.is_used[symbol] = true
+    usage.found.push(symbol.to_u32())
+}
+
+priv fn find_usage(mut c: Compressor) {
+    let semantics = c.semantics
+    let count = semantics.symbols.len()
+    let usage = Usage { is_used: Vec.filled(count, false), first_reads: Vec.filled(count, NO_LINK) }
+    for i in 0..count { if !can_go(c, semantics.symbols[i]) { use_symbol(mut usage, i) } }
+    // The `var` that a function of a block is copied to.
+    for symbol in semantics.symbols() {
+        if symbol.hoisted is .Some(outer) { use_symbol(mut usage, outer.index()) }
+        if symbol.is_plain_function && symbol.hoisted is .None { use_around(mut usage, semantics, symbol) }
+    }
+    let marks: Vec<u8> = Vec.filled(c.before.nodes.len(), 0)
+    let open: Vec<OpenDeclaration> = []
+    let index = c.before.nodes.len()
+    while index > 0 {
+        index -= 1
+        let node = c.before.nodes[index]
+        while open.len() > 0 && node.start < open[open.len() - 1].start { open.truncate(open.len() - 1) }
+        if node.data is .Reference { access, .. } {
+            let link = semantics.references[semantics.links[index].to_u64()].symbol
+            let .Some(symbol) = link else { continue }
+            let is_var = semantics.symbols[symbol.index()].kind == .Var
+            if access == .Write && marks[index] == IS_WRITTEN && is_var { continue }
+            if open.len() == 0 {
+                use_symbol(mut usage, symbol.index())
+            } else {
+                let from = open[open.len() - 1].symbol.to_u64()
+                usage.reads.push(Read { symbol: symbol.index().to_u32(), next: usage.first_reads[from] })
+                usage.first_reads[from] = (usage.reads.len() - 1).to_u32()
+            }
+            continue
+        }
+        if node.data is .Binding { .. } {
+            if marks[index] & IS_LOOSE_NAME == 0 { use_symbol(mut usage, semantics.links[index].to_u64()) }
+            continue
+        }
+        mark_parts(c, node_id(index), mut marks)
+        if loose_declaration(c, node_id(index), marks.view_of()) is .Some(symbol) {
+            open.push(OpenDeclaration { start: node.start, symbol })
+        }
+    }
+    while usage.found.len() > 0 {
+        let symbol = usage.found[usage.found.len() - 1].to_u64()
+        usage.found.truncate(usage.found.len() - 1)
+        let at = usage.first_reads[symbol]
+        while at != NO_LINK {
+            let read = usage.reads[at.to_u64()]
+            use_symbol(mut usage, read.symbol.to_u64())
+            at = read.next
+        }
+    }
+    c.is_used = std.mem.take(mut usage.is_used)
+}
+
+// Another declaration of the name around it keeps the function in its block: see `keep_unhoisted`.
+@cold
+priv fn use_around(mut usage: Usage, semantics: Semantics, function: Symbol) {
+    if semantics.scopes[function.scope.index()].is_strict { return }
+    let around: Option<ScopeId> = .Some(function.scope)
+    while around is .Some(id) {
+        let scope = semantics.scopes[id.index()]
+        let first = scope.first_symbol.to_u64()
+        for i in first..first + scope.symbol_count.to_u64() {
+            if semantics.symbols[i].name == function.name { use_symbol(mut usage, i) }
+        }
+        if takes_variables(scope.kind) && scope.kind != .FunctionBody { return }
+        around = scope.parent
+    }
+}
+
+// Whether other code can not see it.
+priv fn can_go(c: Compressor, symbol: Symbol) -> bool {
+    let is_seen = symbol.scope.index() == 0 && c.is_script
+    if c.has_with || is_seen || symbol.hoisted is .Some(_) || symbol.name == ARGUMENTS { return false }
+    if c.semantics.scopes[symbol.scope.index()].has_direct_eval { return false }
+    symbol.kind is .Var | .Let | .Const | .Function | .Class | .FunctionName | .ClassName
+}
+
+priv fn mark_parts(c: Compressor, id: NodeId, mut marks: Vec<u8>) {
+    match data_of(c.before, id) {
+        .Assignment { target, operator: .Assign, .. } => marks[target.index()] |= IS_WRITTEN,
+        .ExportDeclaration { declaration: part } | .ExportDefault { value: part } | .Labeled { body: part, .. }
+        | .ForClauses { init: .Some(part), .. } | .Decorated { item: part, .. } | .While { body: part, .. }
+        | .DoWhile { body: part, .. } | .For { body: part, .. } | .With { body: part, .. } =>
+            marks[part.index()] |= IS_FIXED,
+        .ForIn { target, body, .. } | .ForOf { target, body, .. } | .ForAwait { target, body, .. } => {
+            marks[target.index()] |= IS_FIXED
+            marks[body.index()] |= IS_FIXED
+        },
+        .If { consequent, alternate, .. } => {
+            marks[consequent.index()] |= IS_FIXED
+            if alternate is .Some(other) { marks[other.index()] |= IS_FIXED }
+        },
+        .Variables { declarators, kind } => {
+            // A `using` calls a method at the end.
+            let is_loose = kind is .Var | .Let | .Const && marks[id.index()] & IS_FIXED == 0
+            if !is_loose { return }
+            for one in c.before.list(declarators) {
+                if data_of(c.before, one) is .Declarator { target, .. } { marks[target.index()] |= IS_LOOSE_NAME }
+            }
+        },
+        .FunctionDeclaration { name: .Some(name), .. } | .ClassDeclaration { name: .Some(name), .. } =>
+            if marks[id.index()] & IS_FIXED == 0 { marks[name.index()] |= IS_LOOSE_NAME },
+        .FunctionExpression { name: .Some(name), .. } | .ClassExpression { name: .Some(name), .. } =>
+            marks[name.index()] |= IS_LOOSE_NAME,
+        _ => (),
+    }
+}
+
+// The variable of a declaration that goes as a whole if the variable is unused.
+priv fn loose_declaration(c: Compressor, id: NodeId, marks: [u8]) -> Option<u32> {
+    let name = match data_of(c.before, id) {
+        .FunctionDeclaration { name: .Some(name), .. } => name,
+        .ClassDeclaration { name: .Some(name), .. } => {
+            if !is_plain_class(c, c.before, id, 0) { return .None }
+            name
+        },
+        .Declarator { target, value: .Some(value) } => {
+            if !(data_of(c.before, target) is .Binding { .. }) || !is_pure(c, c.before, value, 0) { return .None }
+            target
+        },
+        _ => return .None,
+    }
+    if marks[name.index()] & IS_LOOSE_NAME == 0 { return .None }
+    .Some(c.semantics.links[name.index()])
+}
+
+// Whether the variable that `name` declares goes away.
+priv fn is_unused(c: Compressor, name: NodeId) -> bool {
+    if !(data_of(c.before, name) is .Binding { .. }) { return false }
+    !c.is_used[c.semantics.links[name.index()].to_u64()]
+}

@@ -138,7 +138,9 @@ priv fn print_expression_statement(tree: Tree, mut p: Printer, expression: NodeI
     let inner = if p.sets_parens { bare(tree, p, expression) } else { without_casts(tree, expression) }
     let is_bare = (p.erases || p.sets_parens) && inner != expression && data_of(tree, inner) is .String { .. }
     if is_bare { put(mut p, "(") }
-    note_start(mut p, .Statement)
+    // One byte less than `(function(){})()`.
+    let is_negated = p.is_compressed && starts_with_function(tree, p, expression)
+    if is_negated { put(mut p, "!") } else { note_start(mut p, .Statement) }
     print_node(tree, mut p, expression)
     if is_bare { put(mut p, ")") }
 }
@@ -251,6 +253,19 @@ priv fn print_catch(tree: Tree, mut p: Printer, id: NodeId) {
         put(mut p, "catch")
     }
     print_nested(tree, mut p, body)
+}
+
+// Whether the first expression is a call or the like that starts with a function, and no operator needs its value.
+priv fn starts_with_function(tree: Tree, p: Printer, id: NodeId) -> bool {
+    let first = bare(tree, p, id)
+    if data_of(tree, first) is .Sequence { expressions } { first = bare(tree, p, tree.list(expressions)[0]) }
+    loop {
+        let data = data_of(tree, first)
+        if data is .FunctionExpression { .. } { return true }
+        if power_of(data) < .Member { return false }
+        let .Some(part) = first_part(data) else { return false }
+        first = bare(tree, p, part)
+    }
 }
 
 // Whether an `else` after the statement would belong to an `if` at its end.

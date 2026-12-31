@@ -19,6 +19,28 @@ priv fn problem(tree: lava.Tree, found: lava.Semantics, options: lava.Options, c
     .None
 }
 
+// For `same.mjs`.
+priv fn compress_random(mut wrong: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let options = lava.Options { goal: .FunctionBody }
+    let codes: Vec<str> = []
+    for source in std.sys.Fs.read_text("target/compress/random.txt")?.split("\0") {
+        let code = try {
+            let tree = lava.parse(std.bytes.of_str(source), options)?
+            let once = tree.print_compressed(lava.analyze(tree)?).code
+            // Again, as the result is code like any other, with comments that have to be right.
+            let again = lava.parse(once.view_of(), options)?
+            again.print_compressed(lava.analyze(again)?).code
+        } catch {
+            error => {
+                wrong.push("${error.kind}: $source")
+                std.bytes.Bytes.new()
+            },
+        }
+        codes.push(std.text.from_utf8_lossy(code))
+    }
+    std.sys.write_text("target/compress/random-short.txt", std.text.join(codes, "\0"))?
+}
+
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let count: u64 = 0
     let wrong: Vec<str> = []
@@ -30,6 +52,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError,
         let parts = line.split(" ")
         if parts[1] != "JavaScript" { continue }
         let source = std.sys.Fs.read(parts[2])?
+        // In strict mode a function stays in its block, so the compressor has to know.
+        let is_strict = std.text.from_utf8_lossy(source).contains("onlyStrict")
+        if is_strict { source = std.bytes.of_str("\"use strict\";${std.text.from_utf8_lossy(source)}") }
         let options = lava.trees.options_of(parts[2], parts[0], parts[1])
         let (tree, found) = try {
             let tree = lava.parse(source, options)?
@@ -54,6 +79,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError,
         let found = lava.analyze(tree) catch { lava.Error { .. } => continue }
         std.sys.Fs.write("target/compress/$name", tree.print_compressed(found).code.view_of().to_vec())?
     }
+    compress_random(mut wrong)?
     std.sys.write_text("target/compress/wrong.txt", std.text.join(wrong, "\n"))?
     std.sys.Fs.write("target/compress/codes.txt", std.bytes.Bytes.into_vec(move codes))?
     std.sys.write_text("target/compress/list.txt", std.text.join(listed, "\n"))?
