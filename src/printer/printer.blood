@@ -7,6 +7,9 @@ pub struct PrintOptions {
     pub is_minified: bool = false,
     /// True to keep the comments that mean something to tools: every `Comment.Content` but `Prose` and `Jsdoc`.
     pub has_comments: bool = true,
+    /// True to keep, of those, the ones that only help to make the code shorter: `/* @__PURE__ */`,
+    /// `/* @__NO_SIDE_EFFECTS__ */` and `/* @__KEY__ */`. Code that no other tool minifies does not need them.
+    pub has_annotations: bool = true,
     /// True to fill `Printed.mappings`, which a source map needs.
     pub has_mappings: bool = false,
 }
@@ -119,7 +122,7 @@ priv fn print_program(
         short,
         is_compressed,
     }
-    if options.has_comments { sort_comments(tree, mut printer) }
+    if options.has_comments { sort_comments(tree, mut printer, options.has_annotations) }
     print_hashbang(tree, mut printer)
     let .Program { body, .. } = data_of(tree, tree.root()) else { return printer }
     print_statements(tree, mut printer, body)
@@ -266,12 +269,13 @@ priv fn add_mapping(mut p: Printer, source: u32) {
 }
 
 // A license goes before the next statement. All others belong right before their token.
-priv fn sort_comments(tree: Tree, mut p: Printer) {
+priv fn sort_comments(tree: Tree, mut p: Printer, has_annotations: bool) {
     for i in 0..tree.comments.len() {
         match tree.comments[i].content {
             .Prose | .Jsdoc => (),
             .License | .JsdocLicense | .Coverage | .CoverageFile => p.licenses.push(i.to_u32()),
-            .Pure | .NoSideEffects | .PropertyKey | .Webpack | .Turbopack | .Vite => p.notes.push(i.to_u32()),
+            .Pure | .NoSideEffects | .PropertyKey => if has_annotations { p.notes.push(i.to_u32()) },
+            .Webpack | .Turbopack | .Vite => p.notes.push(i.to_u32()),
         }
     }
     find_next_note(tree, mut p)

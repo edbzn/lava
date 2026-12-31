@@ -220,6 +220,9 @@ test "comments that tools read" {
     let tree = parse(b"/*! a */ /* @__PURE__ */ b()")?
     let bare = tree.print(PrintOptions { is_minified: true, has_comments: false })
     assert text_of_print(bare) == "b();"
+    let source = b"/*! a */ /* @__PURE__ */ b(/* @__KEY__ */ 'c'); import(/* @vite-ignore */ d)"
+    let short = parse(source)?.print(PrintOptions { is_minified: true, has_annotations: false })
+    assert text_of_print(short) == "/*! a */b(\"c\");import(/* @vite-ignore */d);"
 }
 
 test "erased types" {

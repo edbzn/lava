@@ -85,7 +85,8 @@ let printed = tree.print_compressed(lava.analyze(tree)?)
 printed.code // function first(e){return e.length===0?void 0:e[0]}
 ```
 
-A call after `/* @__PURE__ */` goes if nothing needs its result. Functions are not inlined.
+A call after `/* @__PURE__ */` goes if nothing needs its result. The other such comments stay for the next tool: leave them
+out with `has_annotations: false`. Functions are not inlined.
 
 [examples/globals.blood](examples/globals.blood) reads a file and prints errors. The node types are in
 [src/ast/node.blood](src/ast/node.blood).
