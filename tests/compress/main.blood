@@ -1,0 +1,62 @@
+namespace lava.compress
+
+// The code has to be right, show others the same names, and be about as short as without the compressor or shorter:
+// `a();return{}` becomes `return a(),{}`, which only pays off when an `if` stands before it.
+priv fn problem(tree: lava.Tree, found: lava.Semantics, options: lava.Options, code: [u8]) -> Option<str> {
+    let (again, after) = try {
+        let again = lava.parse(code, options)?
+        let after = lava.analyze(again)?
+        (move again, move after)
+    } catch { error => return .Some("${error.message(code)} at ${error.at}") }
+    if lava.mangle.seen_names(tree, found, options) != lava.mangle.seen_names(again, after, options) {
+        return .Some("a name that others see")
+    }
+    let form = lava.PrintOptions { is_minified: true }
+    if again.print(form).code.len() > code.len() { return .Some("printed again it is longer") }
+    let plain = tree.print_mangled(found, form)
+    let limit = plain.code.len() + plain.code.len() / 50 + 2
+    if code.len() > limit { return .Some("${code.len()} bytes are more than $limit") }
+    .None
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let count: u64 = 0
+    let wrong: Vec<str> = []
+    // As in `lava.mangle.main`.
+    let codes = std.bytes.Bytes.new()
+    let listed: Vec<str> = []
+    std.sys.Fs.make_dir_all("target/compress")?
+    for line in std.sys.Fs.read_text("target/print/list.txt")?.lines() {
+        let parts = line.split(" ")
+        if parts[1] != "JavaScript" { continue }
+        let source = std.sys.Fs.read(parts[2])?
+        let options = lava.trees.options_of(parts[2], parts[0], parts[1])
+        let (tree, found) = try {
+            let tree = lava.parse(source, options)?
+            let found = lava.analyze(tree)?
+            (move tree, move found)
+        } catch { lava.Error { .. } => continue }
+        count += 1
+        let printed = tree.print_compressed(found)
+        let code = printed.code.view_of()
+        if problem(tree, found, options, code) is .Some(reason) { wrong.push("$line: $reason") }
+        // For `run.mjs`.
+        if parts[0] == "Script" && parts[2].contains("/test262/test/") {
+            listed.push("${codes.len()} ${code.len()} ${parts[2]}")
+            codes.push_bytes(code)
+        }
+    }
+    // For `programs.mjs`.
+    let programs = [("terser/dist/bundle.min.js", "terser.js"), ("typescript/lib/typescript.js", "typescript.js")]
+    for (path, name) in programs {
+        let source = std.sys.Fs.read("target/corpus/$path")?
+        let tree = lava.parse(source) catch { lava.Error { .. } => continue }
+        let found = lava.analyze(tree) catch { lava.Error { .. } => continue }
+        std.sys.Fs.write("target/compress/$name", tree.print_compressed(found).code.view_of().to_vec())?
+    }
+    std.sys.write_text("target/compress/wrong.txt", std.text.join(wrong, "\n"))?
+    std.sys.Fs.write("target/compress/codes.txt", std.bytes.Bytes.into_vec(move codes))?
+    std.sys.write_text("target/compress/list.txt", std.text.join(listed, "\n"))?
+    std.sys.Stdio.write_out("$count files, ${wrong.len()} wrong\n")?
+    if wrong.len() > 0 || count == 0 { 1 } else { 0 }
+}

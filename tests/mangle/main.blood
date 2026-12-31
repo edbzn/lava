@@ -45,8 +45,8 @@ priv fn wrong_symbol(before: lava.Semantics, after: lava.Semantics, pairs: Pairs
     .None
 }
 
-// What other files know: the variables of a script, or the exports of a module.
-priv fn seen_names(tree: lava.Tree, found: lava.Semantics, options: lava.Options) -> Vec<str> {
+// What other files know, in the order of the alphabet: the variables of a script, or the exports of a module.
+pub fn seen_names(tree: lava.Tree, found: lava.Semantics, options: lava.Options) -> Vec<str> {
     let names: Vec<str> = []
     if options.goal is .Script {
         for i in 0..found.symbols().len() {
@@ -61,6 +61,7 @@ priv fn seen_names(tree: lava.Tree, found: lava.Semantics, options: lava.Options
             .Star => "*",
         })
     }
+    names.sort()
     names
 }
 

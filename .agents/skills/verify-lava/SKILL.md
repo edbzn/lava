@@ -40,8 +40,9 @@ A `-k` that matches no test prints `picked=0`. That is not a pass.
 | `src/parser/recover.blood` | `tests/recovery.sh SEED` | TypeScript, and rules that every tree keeps |
 | `src/semantic/` | `tests/scopes.sh`, `tests/mangle.sh`, `tests/verdicts.sh` | TypeScript, test262 |
 | `src/ast/module.blood` | `tests/modules.sh` | ECMA-262, on the tree of TypeScript |
-| `src/printer/` | `tests/print.sh`, `tests/erase.sh`, `tests/source-maps.sh` | The tree that was printed, Node |
+| `src/printer/` | `tests/print.sh`, `tests/compress.sh`, `tests/erase.sh`, `tests/source-maps.sh` | The tree that was printed, Node |
 | `src/mangler/` | `tests/mangle.sh` | What each name referred to before, test262 in Node |
+| `src/compressor/` | `tests/compress.sh`, `tests/stack.sh` | test262 in Node, what terser and TypeScript print |
 | `src/regexp/` | `tests/patterns.sh SEED` | Node, and known trees |
 | `capi/` | `tests/capi.sh` | The tree in Blood |
 | `npm/` | `tests/npm.sh` | acorn, typescript-estree, typescript-eslint |

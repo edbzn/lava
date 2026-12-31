@@ -41,12 +41,14 @@ priv struct Opened {
     start: u32,
 }
 
-priv fn short_names(tree: Tree, semantics: Semantics) -> ShortNames {
+// `live` tells by node whether it is printed. Without it all are.
+priv fn short_names(tree: Tree, semantics: Semantics, live: [bool]) -> ShortNames {
     let mangler = group_symbols(semantics)
     keep_names(mut mangler, tree, semantics)
-    walk_bindings(mut mangler, tree, semantics)
+    walk_bindings(mut mangler, tree, semantics, live)
     join_bodies(mut mangler, tree, semantics)
     for reference in semantics.references.view_of() {
+        if !is_live(live, reference.node) { continue }
         if reference.symbol is .Some(id) { mangler.counts[mangler.roots[id.index()].to_u64()] += 1 }
     }
     let slots = give_slots(mangler, semantics)
@@ -62,6 +64,9 @@ priv fn short_names(tree: Tree, semantics: Semantics) -> ShortNames {
     }
     ShortNames { links, names }
 }
+
+@inline
+priv fn is_live(live: [bool], id: NodeId) -> bool { live.len() == 0 || live[id.index()] }
 
 priv fn group_symbols(semantics: Semantics) -> Mangler {
     let count = semantics.symbols.len()
@@ -146,7 +151,7 @@ priv fn add_place(mut mangler: Mangler, symbol: u64, scope: ScopeId) {
 }
 
 // Visits the nodes in the order of `bind_nodes`, to know the scope around each.
-priv fn walk_bindings(mut mangler: Mangler, tree: Tree, semantics: Semantics) {
+priv fn walk_bindings(mut mangler: Mangler, tree: Tree, semantics: Semantics, live: [bool]) {
     let nodes = tree.nodes()
     let open: Vec<Opened> = [Opened { scope: std.arena.Ordinal.of(0), start: 0 }]
     let next: u64 = 1
@@ -163,7 +168,7 @@ priv fn walk_bindings(mut mangler: Mangler, tree: Tree, semantics: Semantics) {
         match node.data {
             .Binding { .. } => {
                 let symbol = semantics.links[index].to_u64()
-                mangler.counts[mangler.roots[symbol].to_u64()] += 1
+                if is_live(live, node_id(index)) { mangler.counts[mangler.roots[symbol].to_u64()] += 1 }
                 mangler.bindings.push(node_id(index))
                 let scope = open[open.len() - 1].scope
                 if scope != semantics.symbols[symbol].scope { pass_scopes(mut mangler, semantics, symbol, scope) }

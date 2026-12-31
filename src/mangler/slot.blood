@@ -47,6 +47,8 @@ priv fn give_slots(mangler: Mangler, semantics: Semantics) -> Slots {
         let first = scope.first_symbol.to_u64()
         for symbol in first..first + scope.symbol_count.to_u64() {
             if mangler.roots[symbol].to_u64() != symbol || mangler.is_kept[symbol] { continue }
+            // Nothing writes it any more.
+            if mangler.counts[symbol] == 0 { continue }
             while slot < used.len() && used[slot] == stamp { slot += 1 }
             if slot == used.len() {
                 used.push(0)

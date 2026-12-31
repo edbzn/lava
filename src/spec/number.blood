@@ -16,7 +16,11 @@ pub fn NumberValue.to_f64(value: NumberValue) -> f64 {
 // https://tc39.es/ecma262/#sec-numericvalue
 @inline(always)
 priv fn number_value(text: [u8]) -> NumberValue {
-    let value = if text.len() == 1 { (text[0] - '0').to_f64() } else { long_number(text) }
+    value_of_number(if text.len() == 1 { (text[0] - '0').to_f64() } else { long_number(text) })
+}
+
+@inline(always)
+priv fn value_of_number(value: f64) -> NumberValue {
     let bits = value.to_bits()
     NumberValue { low: (bits & 0xFFFFFFFF).to_u32(), high: (bits >> 32).to_u32() }
 }

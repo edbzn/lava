@@ -59,7 +59,13 @@ priv fn print_statement(tree: Tree, mut p: Printer, id: NodeId) {
         .Debugger => print_jump(tree, mut p, "debugger", .None),
         .If { condition, consequent, alternate } => {
             print_condition(tree, mut p, "if", condition)
+            let is_wrapped = p.is_compressed && alternate is .Some(_) && takes_else(tree, consequent)
+            if is_wrapped { put(mut p, "{") }
             print_nested(tree, mut p, consequent)
+            if is_wrapped {
+                p.owes_semicolon = false
+                put(mut p, "}")
+            }
             if alternate is .Some(other) {
                 pay_semicolon(mut p)
                 space(mut p)
@@ -245,4 +251,17 @@ priv fn print_catch(tree: Tree, mut p: Printer, id: NodeId) {
         put(mut p, "catch")
     }
     print_nested(tree, mut p, body)
+}
+
+// Whether an `else` after the statement would belong to an `if` at its end.
+priv fn takes_else(tree: Tree, id: NodeId) -> bool {
+    let last = id
+    loop {
+        match data_of(tree, last) {
+            .If { alternate: .None, .. } => return true,
+            .If { alternate: .Some(body), .. } | .For { body, .. } | .ForIn { body, .. } | .ForOf { body, .. }
+            | .ForAwait { body, .. } | .Labeled { body, .. } | .With { body, .. } => last = body,
+            _ => return false,
+        }
+    }
 }

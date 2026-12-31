@@ -17,7 +17,9 @@ priv fn put_number(mut p: Printer, text: [u8]) {
 // As most are.
 @inline
 priv fn is_short_number(text: [u8]) -> bool {
-    text.len() == 1 || (text.len() <= 3 && text[0] != '0' && text.all({ c => std.text.is_ascii_digit(c) }))
+    // A number of the compressor has no text.
+    if text.len() < 2 { return text.len() == 1 }
+    text.len() <= 3 && text[0] != '0' && text.all({ c => std.text.is_ascii_digit(c) })
 }
 
 // https://tc39.es/ecma262/#sec-literals-numeric-literals

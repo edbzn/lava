@@ -1,0 +1,397 @@
+namespace lava
+
+priv fn write_bool(mut c: Compressor, id: NodeId, value: bool) {
+    let argument = add_number(mut c, id, if value { 0.0 } else { 1.0 })
+    change(mut c, id, .Unary { argument, operator: .Bang })
+}
+
+// The value of `!0` or `!1`.
+priv fn bool_at(c: Compressor, id: NodeId) -> Option<bool> {
+    if plain_data(c, id) is .Unary { argument, operator: .Bang } {
+        if plain_data(c, argument) is .Number { value } { return .Some(value.to_f64() == 0.0) }
+    }
+    .None
+}
+
+priv fn visit_reference(mut c: Compressor, id: NodeId) {
+    if c.has_jsx { return }
+    let text = c.tree.text(id) ?? b""
+    let is_undefined = text == b"undefined"
+    if !is_undefined && text != b"Infinity" { return }
+    if !is_global(c, id) { return }
+    let zero = add_number(mut c, id, 0.0)
+    if is_undefined { return change(mut c, id, .Unary { argument: zero, operator: .Void }) }
+    let one = add_number(mut c, id, 1.0)
+    change(mut c, id, .Binary { left: one, right: zero, operator: .Slash })
+}
+
+// `(0, a.b)()` calls without a `this`, and `delete (0, a.b)` deletes nothing. If `id` was such a value and is now the
+// place itself, it becomes a value again.
+priv fn keep_value(mut c: Compressor, id: NodeId) {
+    let now = plain(c, id)
+    if !is_place(c.tree, now) || is_place(c.before, without_parentheses(c.before, id)) { return }
+    let zero = add_number(mut c, id, 0.0)
+    let expressions = push_run(mut c.tree, [zero, now])
+    let sequence = add_node(mut c, id, .Sequence { expressions })
+    stand_for(mut c, id, sequence)
+}
+
+priv fn is_place(tree: Tree, id: NodeId) -> bool {
+    data_of(tree, id) is .Reference { .. } | .Member { .. } | .Index { .. } | .Chain { .. }
+}
+
+priv fn visit_unary(mut c: Compressor, id: NodeId) {
+    let .Unary { argument, operator } = data_at(c, id) else { return }
+    if operator is .Delete | .Typeof {
+        // `delete undefined` is `false`, and `delete void 0` is not.
+        let name = without_parentheses(c.before, argument)
+        let was = data_of(c.before, name)
+        if was is .Reference { .. } { return change(mut c, name, was) }
+        return keep_value(mut c, argument)
+    }
+    if operator != .Bang { return }
+    simplify_condition(mut c, argument)
+    let inner = plain(c, argument)
+    if bool_at(c, inner) is .Some(value) { return write_bool(mut c, id, !value) }
+    match data_at(c, inner) {
+        .Binary { left, right, operator: equality } => if opposite_of(equality) is .Some(other) {
+            change(mut c, inner, .Binary { left, right, operator: other })
+            stand_for(mut c, id, inner)
+        },
+        .Unary { argument: value, operator: .Bang } => if is_bool(c, value) { stand_for(mut c, id, value) },
+        _ => (),
+    }
+}
+
+// Not of `<`: with `NaN` neither `a < b` nor `a >= b` is true.
+priv fn opposite_of(operator: Token.Kind) -> Option<Token.Kind> {
+    match operator {
+        .Equal => .Some(.NotEqual),
+        .NotEqual => .Some(.Equal),
+        .StrictEqual => .Some(.StrictNotEqual),
+        .StrictNotEqual => .Some(.StrictEqual),
+        _ => .None,
+    }
+}
+
+// The types that an expression can be known to have. `Other` is any.
+@derive(Copy, Eq)
+priv enum ValueType {
+    Other,
+    Undefined,
+    Null,
+    Bool,
+    Number,
+    String,
+}
+
+priv fn is_bool(c: Compressor, id: NodeId) -> bool { type_at(c, id) == .Bool }
+
+priv fn type_at(c: Compressor, id: NodeId) -> ValueType {
+    match plain_data(c, id) {
+        .Null => .Null,
+        .Number { .. } => .Number,
+        .String { .. } | .Template { .. } => .String,
+        .Unary { operator, .. } => match operator {
+            .Bang | .Delete => .Bool,
+            .Typeof => .String,
+            .Void => .Undefined,
+            // Of a `BigInt` it is an error, while `-a` is a `BigInt` again.
+            .Plus => .Number,
+            _ => .Other,
+        },
+        .Binary { left, right, operator } => match operator {
+            .Equal | .NotEqual | .StrictEqual | .StrictNotEqual | .Less | .Greater | .LessEqual | .GreaterEqual | .In
+            | .Instanceof => .Bool,
+            .Plus => {
+                // The left one first would take as many steps as a sum is long, at each of its operators.
+                if plain_data(c, right) is .String { .. } | .Template { .. } { return .String }
+                if plain_data(c, left) is .String { .. } | .Template { .. } { .String } else { .Other }
+            },
+            _ => .Other,
+        },
+        .Logical { left, right, operator: .AndAnd | .OrOr } => {
+            let type = type_at(c, right)
+            // Again without a look at a long left one.
+            let is_same = type == .Bool && is_short_bool(c, left)
+            if is_same { .Bool } else { .Other }
+        },
+        _ => .Other,
+    }
+}
+
+priv fn is_short_bool(c: Compressor, id: NodeId) -> bool {
+    match plain_data(c, id) {
+        .Logical { .. } => false,
+        _ => type_at(c, id) == .Bool,
+    }
+}
+
+priv fn visit_binary(mut c: Compressor, id: NodeId) {
+    let .Binary { left, right, operator } = data_at(c, id) else { return }
+    let loose: Token.Kind = match operator {
+        .StrictEqual | .Equal => .Equal,
+        .StrictNotEqual | .NotEqual => .NotEqual,
+        _ => return,
+    }
+    if compare_typeof(mut c, id, left, right, loose) || compare_typeof(mut c, id, right, left, loose) { return }
+    let type = type_at(c, left)
+    if operator != loose && type != .Other && type == type_at(c, right) {
+        change(mut c, id, .Binary { left, right, operator: loose })
+    }
+}
+
+// No other result of `typeof` comes after "u", so `typeof a == "undefined"` is `typeof a > "u"`.
+priv fn compare_typeof(mut c: Compressor, id: NodeId, left: NodeId, right: NodeId, operator: Token.Kind) -> bool {
+    let is_typeof = plain_data(c, left) is .Unary { operator: .Typeof, .. }
+    if !is_typeof || !(plain_data(c, right) is .String { .. }) { return false }
+    if (c.tree.text(plain(c, right)) ?? b"") != b"undefined" { return false }
+    let letter = add_string(mut c, b"u")
+    let order: Token.Kind = if operator == .Equal { .Greater } else { .Less }
+    change(mut c, id, .Binary { left, right: letter, operator: order })
+    true
+}
+
+// `a = a + b` is `a += b`.
+priv fn visit_assignment(mut c: Compressor, id: NodeId) {
+    let .Assignment { target, value, operator: .Assign } = data_at(c, id) else { return }
+    let .Binary { left, right, operator } = plain_data(c, value) else { return }
+    let .Some(joined) = assignment_of(operator) else { return }
+    if !(data_at(c, target) is .Reference { .. }) || !is_same_variable(c, target, left) { return }
+    change(mut c, id, .Assignment { target, value: right, operator: joined })
+}
+
+priv fn assignment_of(operator: Token.Kind) -> Option<Token.Kind> {
+    match operator {
+        .Plus => .Some(.PlusAssign),
+        .Minus => .Some(.MinusAssign),
+        .Star => .Some(.StarAssign),
+        .Slash => .Some(.SlashAssign),
+        .Percent => .Some(.PercentAssign),
+        .ShiftLeft => .Some(.ShiftLeftAssign),
+        .ShiftRight => .Some(.ShiftRightAssign),
+        .ShiftRightUnsigned => .Some(.ShiftRightUnsignedAssign),
+        .Ampersand => .Some(.AmpersandAssign),
+        .Bar => .Some(.BarAssign),
+        .Caret => .Some(.CaretAssign),
+        _ => .None,
+    }
+}
+
+priv fn is_same_variable(c: Compressor, a: NodeId, b: NodeId) -> bool {
+    let .Some(one) = variable_at(c, a) else { return false }
+    let .Some(other) = variable_at(c, b) else { return false }
+    one == other
+}
+
+// Whether both are the same variable or the same short literal, so that one of them can stand for both.
+priv fn is_same_simple(c: Compressor, a: NodeId, b: NodeId) -> bool {
+    let (x, y) = (plain(c, a), plain(c, b))
+    match (data_at(c, x), data_at(c, y)) {
+        (.Reference { .. }, .Reference { .. }) => is_same_variable(c, x, y),
+        (.Number { value: one }, .Number { value: other }) => one == other,
+        (.Null, .Null) | (.This, .This) => true,
+        (.String { .. }, .String { .. }) => (c.tree.text(x) ?? b"") == (c.tree.text(y) ?? b""),
+        (.Unary { argument: one, operator: first }, .Unary { argument: other, operator: second }) =>
+            first == second && first is .Bang | .Void && is_same_simple(c, one, other),
+        _ => false,
+    }
+}
+
+// Of an expression where only true or false counts.
+priv fn simplify_condition(mut c: Compressor, id: NodeId) {
+    let at = id
+    loop {
+        let inner = plain(c, at)
+        match data_at(c, inner) {
+            // `!!a`
+            .Unary { argument, operator: .Bang } => {
+                let .Unary { argument: value, operator: .Bang } = plain_data(c, argument) else { return }
+                if bool_at(c, argument) is .Some(_) { return }
+                stand_for(mut c, inner, value)
+                at = value
+            },
+            .Logical { left, right, operator } => {
+                simplify_condition(mut c, right)
+                // `!!a ?? b` is always `!!a`.
+                if operator == .Coalesce { return }
+                at = left
+            },
+            .Conditional { condition, consequent, alternate } => {
+                simplify_condition(mut c, consequent)
+                simplify_condition(mut c, alternate)
+                match (bool_at(c, consequent), bool_at(c, alternate)) {
+                    (.Some(true), .None) =>
+                        change(mut c, inner, .Logical { left: condition, right: alternate, operator: .OrOr }),
+                    (.None, .Some(false)) =>
+                        change(mut c, inner, .Logical { left: condition, right: consequent, operator: .AndAnd }),
+                    _ => (),
+                }
+                return
+            },
+            .Sequence { expressions } => {
+                let items = c.tree.list(expressions)
+                at = items[items.len() - 1]
+            },
+            _ => return,
+        }
+    }
+}
+
+// The opposite of a condition.
+priv fn negate(mut c: Compressor, id: NodeId) -> NodeId {
+    let inner = plain(c, id)
+    if data_at(c, inner) is .Unary { argument, operator: .Bang } {
+        if bool_at(c, inner) is .None { return argument }
+    }
+    let not = add_node(mut c, id, .Unary { argument: id, operator: .Bang })
+    visit_unary(mut c, not)
+    not
+}
+
+// Whether `!` in front of it takes a byte or more, so that a form without it is shorter.
+priv fn is_negated(c: Compressor, id: NodeId) -> bool {
+    plain_data(c, id) is .Unary { operator: .Bang, .. } && bool_at(c, id) is .None
+}
+
+priv fn visit_conditional(mut c: Compressor, id: NodeId) {
+    let .Conditional { condition, .. } = data_at(c, id) else { return }
+    simplify_condition(mut c, condition)
+    if is_negated(c, condition) {
+        let .Conditional { consequent, alternate, .. } = data_at(c, id) else { return }
+        condition = negate(mut c, condition)
+        change(mut c, id, .Conditional { condition, consequent: alternate, alternate: consequent })
+    }
+    let .Conditional { consequent, alternate, .. } = data_at(c, id) else { return }
+    if join_bools(mut c, id, condition, consequent, alternate) { return }
+    // `a ? a : b` and `a ? b : a`
+    if is_same_variable(c, condition, consequent) {
+        return change(mut c, id, .Logical { left: condition, right: alternate, operator: .OrOr })
+    }
+    if is_same_variable(c, condition, alternate) {
+        return change(mut c, id, .Logical { left: condition, right: consequent, operator: .AndAnd })
+    }
+    if is_same_simple(c, consequent, alternate) {
+        let sequence = add_sequence(mut c, condition, consequent)
+        return stand_for(mut c, id, sequence)
+    }
+    // `a ? b ? c : d : d`
+    if plain_data(c, consequent) is .Conditional { condition: inner, consequent: first, alternate: last } {
+        if is_same_simple(c, last, alternate) {
+            let both = add_node(mut c, condition, .Logical { left: condition, right: inner, operator: .AndAnd })
+            return change(mut c, id, .Conditional { condition: both, consequent: first, alternate })
+        }
+    }
+    // `a ? b : c ? b : d`
+    if plain_data(c, alternate) is .Conditional { condition: inner, consequent: first, alternate: last } {
+        if is_same_simple(c, first, consequent) {
+            let either = add_node(mut c, condition, .Logical { left: condition, right: inner, operator: .OrOr })
+            return change(mut c, id, .Conditional { condition: either, consequent, alternate: last })
+        }
+    }
+    join_assignments(mut c, id, condition, consequent, alternate)
+}
+
+// Where a branch is `!0` or `!1`.
+priv fn join_bools(
+    mut c: Compressor,
+    id: NodeId,
+    condition: NodeId,
+    consequent: NodeId,
+    alternate: NodeId,
+) -> bool {
+    match (bool_at(c, consequent), bool_at(c, alternate)) {
+        (.Some(true), .Some(false)) => {
+            if is_bool(c, condition) {
+                stand_for(mut c, id, condition)
+            } else {
+                let not = add_node(mut c, id, .Unary { argument: condition, operator: .Bang })
+                change(mut c, id, .Unary { argument: not, operator: .Bang })
+            }
+        },
+        (.Some(false), .Some(true)) => {
+            let not = negate(mut c, condition)
+            if is_bool(c, not) { stand_for(mut c, id, not) } else { return false }
+        },
+        (.Some(true), .None) => {
+            if !is_bool(c, condition) { return false }
+            change(mut c, id, .Logical { left: condition, right: alternate, operator: .OrOr })
+        },
+        (.Some(false), .None) => {
+            let not = negate(mut c, condition)
+            if !is_bool(c, not) { return false }
+            change(mut c, id, .Logical { left: not, right: alternate, operator: .AndAnd })
+        },
+        (.None, .Some(false)) => {
+            if !is_bool(c, condition) { return false }
+            change(mut c, id, .Logical { left: condition, right: consequent, operator: .AndAnd })
+        },
+        (.None, .Some(true)) => {
+            let not = negate(mut c, condition)
+            if !is_bool(c, not) { return false }
+            change(mut c, id, .Logical { left: not, right: consequent, operator: .OrOr })
+        },
+        _ => return false,
+    }
+    true
+}
+
+// `a ? b = c : b = d` is `b = a ? c : d`.
+priv fn join_assignments(
+    mut c: Compressor,
+    id: NodeId,
+    condition: NodeId,
+    consequent: NodeId,
+    alternate: NodeId,
+) {
+    let .Assignment { target, value: first, operator: .Assign } = plain_data(c, consequent) else { return }
+    let .Assignment { target: other, value: last, operator: .Assign } = plain_data(c, alternate) else { return }
+    let is_variable = data_at(c, target) is .Reference { .. } && data_at(c, other) is .Reference { .. }
+    if !is_variable || !is_same_variable(c, target, other) { return }
+    // The function would lose the name that it takes from the variable.
+    if takes_name(c, first) || takes_name(c, last) { return }
+    let value = add_node(mut c, condition, .Conditional { condition, consequent: first, alternate: last })
+    visit_conditional(mut c, value)
+    change(mut c, id, .Assignment { target, value, operator: .Assign })
+}
+
+// https://tc39.es/ecma262/#sec-isanonymousfunctiondefinition
+priv fn takes_name(c: Compressor, id: NodeId) -> bool {
+    plain_data(c, id) is .Arrow { .. } | .FunctionExpression { name: .None, .. } | .ClassExpression { name: .None, .. }
+}
+
+// Writes a string that is a key as a name or a whole number.
+priv fn name_key(mut c: Compressor, id: NodeId) -> bool {
+    if !(data_at(c, id) is .String { has_escape: false }) { return false }
+    let text = c.tree.text(id) ?? b""
+    if text.len() == 0 { return false }
+    if is_whole_key(text) {
+        let value: u64 = 0
+        for digit in text { value = value * 10 + (digit - '0').to_u64() }
+        change(mut c, id, .Number { value: value_of_number(value.to_f64()) })
+        return false
+    }
+    let is_name = !std.text.is_ascii_digit(text[0]) && text.all({ b => WORD_BYTES.contains(b) })
+    if !is_name { return false }
+    let node = c.tree.nodes[id.index()]
+    c.tree.nodes[id.index()] = Node { start: node.start + 1, end: node.end - 1, data: .Name { has_escape: false } }
+    true
+}
+
+// Whether a number has this text: `1`, but not `01`.
+priv fn is_whole_key(text: [u8]) -> bool {
+    text.len() <= 15 && (text[0] != '0' || text.len() == 1) && text.all({ b => std.text.is_ascii_digit(b) })
+}
+
+// `{ ["a"]: b }` is `{ a: b }`, but `{ ["__proto__"]: b }` sets no prototype.
+priv fn name_computed(mut c: Compressor, key: NodeId) -> bool {
+    if !(data_at(c, key) is .String { has_escape: false }) { return false }
+    (c.tree.text(key) ?? b"") != b"__proto__"
+}
+
+// Of a class, where some names mean something else.
+priv fn name_member(mut c: Compressor, key: NodeId) {
+    let text = c.tree.text(key) ?? b""
+    if text == b"constructor" || text == b"prototype" { return }
+    let _ = name_key(mut c, key)
+}

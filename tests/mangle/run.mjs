@@ -3,10 +3,11 @@ import { availableParallelism } from "node:os";
 import { createContext, Script } from "node:vm";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 
-// Runs the tests of test262 in Node, first as they are and then with the short names that `main.blood` wrote. Each that
-// passes has to pass again.
+// Runs the tests of test262 in Node, first as they are and then as `main.blood` wrote them to the folder of the first
+// argument: with short names, or compressed. Each that passes has to pass again.
+const OUT = process.argv[2] ?? "target/mangle";
 const HARNESS = "target/test262/harness";
-const files = readFileSync("target/mangle/list.txt", "utf8").split("\n").filter(Boolean).map((line) => line.split(" "));
+const files = readFileSync(`${OUT}/list.txt`, "utf8").split("\n").filter(Boolean).map((line) => line.split(" "));
 
 /** These read the name of a function or its source text, which short names change. */
 const READS_NAMES = /error-tostring-function|\.name\b|"name"|'name'|\.toString\(\)|fn-name|Function\.prototype\.toString|\.stack\b/;
@@ -41,7 +42,7 @@ async function failure(code, flags, includes) {
 
 if (!isMainThread) {
   process.on("unhandledRejection", () => {});
-  const codes = readFileSync("target/mangle/codes.txt");
+  const codes = readFileSync(`${OUT}/codes.txt`);
   for (let i = workerData.first; i < files.length; i += workerData.step) {
     const [start, length, path] = files[i];
     const code = readFileSync(path, "utf8");
@@ -71,7 +72,7 @@ if (!isMainThread) {
       ran++;
       if (problem) wrong.push(`${files[last.i][2]} ${problem}`);
     };
-    const worker = new Worker(new URL(import.meta.url), { workerData: { first, step } });
+    const worker = new Worker(new URL(import.meta.url), { workerData: { first, step }, argv: process.argv.slice(2) });
     worker.on("message", (message) => {
       last = message;
       if ("problem" in message) note(message.problem);
@@ -85,7 +86,7 @@ if (!isMainThread) {
     worker.once("exit", (code) => code === 0 && done());
   });
   await Promise.all(Array.from({ length: step }, (_, first) => work(first)));
-  writeFileSync("target/mangle/wrong-runs.txt", wrong.join("\n"));
-  console.log(`${ran} tests pass in Node, ${wrong.length} of them not with short names, ${ended} out of memory`);
+  writeFileSync(`${OUT}/wrong-runs.txt`, wrong.join("\n"));
+  console.log(`${ran} tests pass in Node, ${wrong.length} of them not any more, ${ended} out of memory`);
   process.exit(wrong.length > 0 || ran < 30_000 ? 1 : 0);
 }

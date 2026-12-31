@@ -1,0 +1,208 @@
+/// The compressor. It rewrites a tree into one that does the same with less code.
+///
+/// It works on a copy of the nodes, and visits them in their order: children first. A node changes in place. An
+/// expression that another one replaces becomes a `Parenthesized` around it, as the printer sets the parentheses
+/// itself. So names keep their nodes, and what `Semantics` knows about them stays true: code never moves to another
+/// scope.
+namespace lava
+
+priv struct Compressor {
+    tree: Tree,
+    before: view Tree,
+    semantics: view Semantics,
+    // A `with` can catch any name.
+    has_with: bool = false,
+    // `<Infinity/>` needs its name.
+    has_jsx: bool = false,
+    // There `return undefined` waits for its value, and `return` does not.
+    has_async_generator: bool = false,
+    // By scope, whether a direct `eval` in it or around it may declare more names.
+    sees_eval: Vec<bool> = [],
+}
+
+/// Like `Tree.print_mangled`, but shortens expressions and statements too. The code is always minified. It does the
+/// same as before, with these exceptions:
+///
+/// - the `name`, `length` and text of functions may change
+/// - the value of a script as a whole, which only `eval` and the like return
+pub fn Tree.print_compressed(
+    tree: Tree,
+    semantics: Semantics,
+    options: PrintOptions = PrintOptions {},
+) -> Printed
+    requires tree.dialect == .JavaScript && semantics.links.len() == tree.nodes.len()
+{
+    let after = compress(tree, semantics)
+    let short = short_names(tree, semantics, live_nodes(after))
+    // The nodes that are new have no names.
+    while short.links.len() < after.nodes.len() { short.links.push(0) }
+    let printer = print_program(after, PrintOptions { is_minified: true, ..options }, false, move short, true)
+    let Printer { out, mappings, .. } = move printer
+    Printed { code: move out, mappings: move mappings }
+}
+
+priv fn compress(tree: Tree, semantics: Semantics) -> Tree from { tree } {
+    let c = Compressor {
+        tree: Tree {
+            source: tree.source,
+            nodes: tree.nodes.clone(),
+            lists: tree.lists.clone(),
+            comments: tree.comments.clone(),
+            texts: Texts { all: tree.texts.all.clone(), bytes: tree.texts.bytes.clone() },
+            dialect: tree.dialect,
+            has_module_syntax: tree.has_module_syntax,
+            is_strict: tree.is_strict,
+        },
+        before: tree,
+        semantics,
+    }
+    for node in tree.nodes() {
+        if node.data is .With { .. } { c.has_with = true }
+        if node.data is .JsxOpening { .. } { c.has_jsx = true }
+        if node.data is .Signature { kind: .AsyncGenerator, .. } { c.has_async_generator = true }
+    }
+    for scope in semantics.scopes() {
+        let is_seen = scope.parent is .Some(parent) && c.sees_eval[parent.index()]
+        c.sees_eval.push(is_seen || scope.has_direct_eval)
+    }
+    for i in 0..tree.nodes.len() { visit(mut c, node_id(i)) }
+    // The root is the last node.
+    let root = tree.nodes[tree.root().index()]
+    let _ = push_node(mut c.tree, root.start, root.end, data_of(c.tree, tree.root()))
+    let Compressor { tree: after, .. } = move c
+    after
+}
+
+// By node, whether the program still has it.
+priv fn live_nodes(tree: Tree) -> Vec<bool> {
+    let live = Vec.filled(tree.nodes.len(), false)
+    let open: Vec<NodeId> = [tree.root()]
+    while open.len() > 0 {
+        let id = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        live[id.index()] = true
+        tree.children_into(id, mut open)
+    }
+    live
+}
+
+@inline
+priv fn data_at(c: Compressor, id: NodeId) -> Node.Data { data_of(c.tree, id) }
+
+@inline
+priv fn change(mut c: Compressor, id: NodeId, data: Node.Data) { set_node_data(mut c.tree, id, data) }
+
+// A new node, at the place of `at`.
+priv fn add_node(mut c: Compressor, at: NodeId, data: Node.Data) -> NodeId {
+    let start = start_of(c.tree, at)
+    push_node(mut c.tree, start, start, data)
+}
+
+// From now on `id` is the expression `inner`.
+@inline
+priv fn stand_for(mut c: Compressor, id: NodeId, inner: NodeId) {
+    change(mut c, id, .Parenthesized { expression: inner })
+}
+
+// Without its parentheses.
+@inline
+priv fn plain(c: Compressor, id: NodeId) -> NodeId { without_parentheses(c.tree, id) }
+
+@inline
+priv fn plain_data(c: Compressor, id: NodeId) -> Node.Data { data_of(c.tree, plain(c, id)) }
+
+priv fn add_number(mut c: Compressor, at: NodeId, value: f64) -> NodeId {
+    add_node(mut c, at, .Number { value: value_of_number(value) })
+}
+
+// A string that is not in the source starts after its end, where `Tree.text` looks it up.
+priv fn add_string(mut c: Compressor, text: [u8]) -> NodeId {
+    let count = c.tree.texts.all.len()
+    let end = c.tree.source.len().to_u32()
+    let start = if count > 0 { std.num.max(c.tree.texts.all[count - 1].start, end) + 1 } else { end + 1 }
+    c.tree.texts.bytes.push_bytes(text)
+    c.tree.texts.all.push(TextValue { start, end: c.tree.texts.bytes.len().to_u32() })
+    push_node(mut c.tree, start, start, .String { has_escape: true })
+}
+
+// The variable that a plain name refers to. With a `with` it could be another one.
+priv fn variable_at(c: Compressor, id: NodeId) -> Option<SymbolId> {
+    let node = plain(c, id)
+    if c.has_with || node.index() >= c.before.nodes.len() || !(data_at(c, node) is .Reference { .. }) { return .None }
+    let .Some(reference) = c.semantics.reference_of(c.before, node) else { return .None }
+    c.semantics.references[reference.index()].symbol
+}
+
+// Whether `id` was the global `undefined`, `NaN` or `Infinity`, or another name that nothing declares.
+priv fn is_global(c: Compressor, id: NodeId) -> bool {
+    if c.has_with { return false }
+    let .Some(found) = c.semantics.reference_of(c.before, id) else { return false }
+    let reference = c.semantics.references[found.index()]
+    reference.symbol is .None && !c.sees_eval[reference.scope.index()]
+}
+
+priv fn visit(mut c: Compressor, id: NodeId) {
+    match data_at(c, id) {
+        .True => write_bool(mut c, id, true),
+        .False => write_bool(mut c, id, false),
+        .Reference { access: .Read, .. } => visit_reference(mut c, id),
+        .Unary { .. } => visit_unary(mut c, id),
+        .Binary { .. } => visit_binary(mut c, id),
+        .Assignment { .. } => visit_assignment(mut c, id),
+        .Conditional { .. } => visit_conditional(mut c, id),
+        .Sequence { expressions } => {
+            let items: Vec<NodeId> = []
+            for one in tree_items(c, expressions) { push_expressions(c, one, mut items) }
+            let expressions = push_run(mut c.tree, items.view_of())
+            change(mut c, id, .Sequence { expressions })
+        },
+        .Call { callee, .. } => keep_value(mut c, callee),
+        .TaggedTemplate { tag, .. } => keep_value(mut c, tag),
+        .Index { object, index, is_optional } => {
+            let key = plain(c, index)
+            if name_key(mut c, key) { change(mut c, id, .Member { object, property: key, is_optional }) }
+        },
+        .Property { key, value, is_computed, is_shorthand } => {
+            // `{ undefined }`
+            let is_name = data_at(c, variable_of(c.tree, value)) is .Reference { .. } | .Binding { .. }
+            let is_shorthand = is_shorthand && is_name
+            let is_computed = is_computed && !name_computed(mut c, key)
+            if !is_computed { let _ = name_key(mut c, key) }
+            change(mut c, id, .Property { key, value, is_computed, is_shorthand })
+        },
+        .PatternProperty { key, is_computed: false, .. } | .ObjectMethod { key, is_computed: false, .. } => {
+            let _ = name_key(mut c, key)
+        },
+        .Method { key, is_computed: false, .. } | .Field { key, is_computed: false, .. } => name_member(mut c, key),
+        .Arrow { signature, body } => {
+            let .FunctionBody { body: list, .. } = data_at(c, body) else { return }
+            let items = c.tree.list(list)
+            if items.len() != 1 { return }
+            if data_at(c, items[0]) is .Return { argument: .Some(value) } {
+                change(mut c, id, .Arrow { signature, body: value })
+            }
+        },
+        _ => visit_statement(mut c, id),
+    }
+}
+
+priv fn tree_items(c: Compressor, list: ListId) -> Vec<NodeId> { c.tree.list(list).to_vec() }
+
+// Adds the parts of a sequence, or the one expression.
+priv fn push_expressions(c: Compressor, id: NodeId, mut out: Vec<NodeId>) {
+    let inner = plain(c, id)
+    if data_at(c, inner) is .Sequence { expressions } {
+        for one in c.tree.list(expressions) { out.push(one) }
+    } else {
+        out.push(id)
+    }
+}
+
+// The value of `first`, which is not needed, and then that of `last`.
+priv fn add_sequence(mut c: Compressor, first: NodeId, last: NodeId) -> NodeId {
+    let items: Vec<NodeId> = []
+    push_expressions(c, first, mut items)
+    push_expressions(c, last, mut items)
+    let expressions = push_run(mut c.tree, items.view_of())
+    add_node(mut c, first, .Sequence { expressions })
+}

@@ -17,6 +17,7 @@ A parser for JavaScript, TypeScript and JSX, written in [Blood](https://github.c
 - **Complete.** Scopes, early errors, comments, error recovery, imports and exports.
 - **Prints too.** Pretty or minified, with source maps, and without types if you like. 62,686 files give the same tree again.
 - **Short names.** Renames local variables to make code smaller. 49,196 files keep the meaning of every name.
+- **Shorter code.** Also rewrites expressions and statements. 36,226 tests of test262 and the TypeScript compiler still run as before.
 - **RegExp too.** Parses patterns, and agrees with Node on 100,000 random ones.
 - **No dependencies.** For Blood, C, Node, Bun, Deno and the browser.
 
@@ -73,8 +74,15 @@ let printed = tree.print_mangled(lava.analyze(tree)?, lava.PrintOptions { is_min
 printed.code // function area(e,t){return e*t}
 ```
 
-It takes JavaScript only. Exports, the globals of a script, and all that `eval` or `with` can see keep their names. Expressions
-stay as they are, so a full minifier makes smaller code.
+It takes JavaScript only. Exports, the globals of a script, and all that `eval` or `with` can see keep their names.
+
+`tree.print_compressed()` shortens expressions and statements too:
+
+```blood
+let tree = lava.parse(b"function first(list) { if (list.length === 0) { return undefined } return list[0] }")?
+let printed = tree.print_compressed(lava.analyze(tree)?)
+printed.code // function first(e){return e.length===0?void 0:e[0]}
+```
 
 [examples/globals.blood](examples/globals.blood) reads a file and prints errors. The node types are in
 [src/ast/node.blood](src/ast/node.blood).

@@ -1,0 +1,207 @@
+namespace lava
+
+// What happens after the last statement of a list.
+@repr(u8)
+@derive(Copy, Eq)
+priv enum ListEnd {
+    // The function returns `undefined`.
+    Function,
+    // The loop goes on with its next round.
+    Loop,
+    Other,
+}
+
+priv fn visit_statement(mut c: Compressor, id: NodeId) {
+    match data_at(c, id) {
+        .Program { body, goal } => {
+            let end: ListEnd = if goal is .FunctionBody { .Function } else { .Other }
+            let body = compress_list(mut c, body, end)
+            change(mut c, id, .Program { body, goal })
+        },
+        .FunctionBody { body, is_strict } => {
+            let body = compress_list(mut c, body, .Function)
+            change(mut c, id, .FunctionBody { body, is_strict })
+        },
+        .Block { body, has_lexical_declaration } => {
+            let body = compress_list(mut c, body, .Other)
+            change(mut c, id, .Block { body, has_lexical_declaration })
+        },
+        .StaticBlock { body } => {
+            let body = compress_list(mut c, body, .Other)
+            change(mut c, id, .StaticBlock { body })
+        },
+        .Case { condition, body } => {
+            let body = compress_list(mut c, body, .Other)
+            change(mut c, id, .Case { condition, body })
+        },
+        .Switch { cases, .. } => end_switch(mut c, cases),
+        .If { .. } => visit_if(mut c, id),
+        .While { condition, body } => {
+            settle_loop(mut c, body)
+            let clauses = add_node(mut c, id, .ForClauses { init: .None, condition: .Some(condition), update: .None })
+            visit_clauses(mut c, clauses)
+            change(mut c, id, .For { clauses, body, has_lexical_declaration: false })
+        },
+        .DoWhile { body, condition } => {
+            settle_loop(mut c, body)
+            simplify_condition(mut c, condition)
+        },
+        .ForClauses { .. } => visit_clauses(mut c, id),
+        .For { body, .. } | .ForIn { body, .. } | .ForOf { body, .. } | .ForAwait { body, .. } =>
+            settle_loop(mut c, body),
+        .Labeled { body, .. } | .With { body, .. } => settle(mut c, body),
+        _ => (),
+    }
+}
+
+priv fn visit_clauses(mut c: Compressor, id: NodeId) {
+    let .ForClauses { init, condition, update } = data_at(c, id) else { return }
+    let .Some(check) = condition else { return }
+    simplify_condition(mut c, check)
+    if bool_at(c, check) != .Some(true) { return }
+    change(mut c, id, .ForClauses { init, condition: .None, update })
+}
+
+// Of a statement that stands alone, as the body of an `if` or a loop: braces around one or no statement go.
+priv fn settle(mut c: Compressor, id: NodeId) {
+    let .Block { body, has_lexical_declaration: false } = data_at(c, id) else { return }
+    let items = c.tree.list(body)
+    if items.len() > 1 { return }
+    let data = if items.len() == 0 { Node.Data.Empty } else { data_at(c, items[0]) }
+    change(mut c, id, data)
+}
+
+priv fn settle_loop(mut c: Compressor, id: NodeId) {
+    if data_at(c, id) is .Block { body, has_lexical_declaration } {
+        let body = compress_list(mut c, body, .Loop)
+        change(mut c, id, .Block { body, has_lexical_declaration })
+    }
+    settle(mut c, id)
+}
+
+// The `break` at the end of the last `case` does nothing.
+priv fn end_switch(mut c: Compressor, cases: ListId) {
+    let items = c.tree.list(cases)
+    if items.len() == 0 { return }
+    let last = items[items.len() - 1]
+    let .Case { condition, body } = data_at(c, last) else { return }
+    let statements = tree_items(c, body)
+    let count = statements.len()
+    if count == 0 || !(data_at(c, statements[count - 1]) is .Break { label: .None }) { return }
+    let body = push_run(mut c.tree, statements.view_of()[0..count - 1])
+    change(mut c, last, .Case { condition, body })
+}
+
+priv fn expression_at(c: Compressor, id: NodeId) -> Option<NodeId> {
+    if data_at(c, id) is .ExpressionStatement { expression } { .Some(expression) } else { .None }
+}
+
+priv fn visit_if(mut c: Compressor, id: NodeId) {
+    let .If { condition, consequent, alternate } = data_at(c, id) else { return }
+    settle(mut c, consequent)
+    if alternate is .Some(other) {
+        settle(mut c, other)
+        if data_at(c, other) is .Empty { alternate = .None }
+    }
+    simplify_condition(mut c, condition)
+    if data_at(c, consequent) is .Empty {
+        let .Some(other) = alternate else {
+            return change(mut c, id, .ExpressionStatement { expression: condition })
+        }
+        condition = negate(mut c, condition)
+        consequent = other
+        alternate = .None
+    }
+    let .Some(other) = alternate else { return visit_lone_if(mut c, id, condition, consequent) }
+    if is_negated(c, condition) {
+        condition = negate(mut c, condition)
+        let before = consequent
+        consequent = other
+        other = before
+    }
+    change(mut c, id, .If { condition, consequent, alternate: .Some(other) })
+    let _ = join_branches(mut c, id, condition, consequent, other)
+}
+
+// An `if` without `else`.
+priv fn visit_lone_if(mut c: Compressor, id: NodeId, condition: NodeId, consequent: NodeId) {
+    if expression_at(c, consequent) is .Some(then) {
+        let is_or = is_negated(c, condition)
+        let left = if is_or { negate(mut c, condition) } else { condition }
+        let operator: Token.Kind = if is_or { .OrOr } else { .AndAnd }
+        let expression = add_node(mut c, id, .Logical { left, right: then, operator })
+        return change(mut c, id, .ExpressionStatement { expression })
+    }
+    // `if (a) if (b) c`
+    if data_at(c, consequent) is .If { condition: inner, consequent: then, alternate: .None } {
+        let both = add_node(mut c, id, .Logical { left: condition, right: inner, operator: .AndAnd })
+        return change(mut c, id, .If { condition: both, consequent: then, alternate: .None })
+    }
+    change(mut c, id, .If { condition, consequent, alternate: .None })
+}
+
+// Makes `id` one statement if both branches are an expression, a `return` or a `throw`.
+priv fn join_branches(mut c: Compressor, id: NodeId, condition: NodeId, first: NodeId, last: NodeId) -> bool {
+    match (data_at(c, first), data_at(c, last)) {
+        (.ExpressionStatement { expression: one }, .ExpressionStatement { expression: other }) => {
+            let expression = add_conditional(mut c, condition, one, other)
+            change(mut c, id, .ExpressionStatement { expression })
+        },
+        (.Return { argument: .None }, .Return { argument: .None }) => return false,
+        (.Return { argument: one }, .Return { argument: other }) => {
+            if (one is .None || other is .None) && c.has_async_generator { return false }
+            let value = one ?? add_undefined(mut c, condition)
+            let rest = other ?? add_undefined(mut c, condition)
+            let argument = add_conditional(mut c, condition, value, rest)
+            change(mut c, id, .Return { argument: .Some(argument) })
+        },
+        (.Throw { argument: one }, .Throw { argument: other }) => {
+            let argument = add_conditional(mut c, condition, one, other)
+            change(mut c, id, .Throw { argument })
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn add_conditional(mut c: Compressor, condition: NodeId, consequent: NodeId, alternate: NodeId) -> NodeId {
+    let id = add_node(mut c, condition, .Conditional { condition, consequent, alternate })
+    visit_conditional(mut c, id)
+    id
+}
+
+priv fn add_undefined(mut c: Compressor, at: NodeId) -> NodeId {
+    let argument = add_number(mut c, at, 0.0)
+    add_node(mut c, at, .Unary { argument, operator: .Void })
+}
+
+// Whether the code after the statement never runs.
+priv fn ends_in_jump(c: Compressor, id: NodeId) -> bool {
+    let last = id
+    loop {
+        match data_at(c, last) {
+            .Return { .. } | .Throw { .. } | .Break { .. } | .Continue { .. } => return true,
+            .Block { body, .. } => {
+                let items = c.tree.list(body)
+                if items.len() == 0 { return false }
+                last = items[items.len() - 1]
+            },
+            .If { consequent, alternate: .Some(other), .. } => {
+                if !ends_in_jump(c, consequent) { return false }
+                last = other
+            },
+            _ => return false,
+        }
+    }
+}
+
+// Whether the statement declares something that only its own block may see.
+priv fn declares_in_block(c: Compressor, id: NodeId) -> bool {
+    match data_at(c, id) {
+        .Variables { kind, .. } => kind != .Var,
+        .FunctionDeclaration { .. } | .ClassDeclaration { .. } | .Decorated { .. } => true,
+        // `a: function b() { }`
+        .Labeled { body, .. } => declares_in_block(c, body),
+        _ => false,
+    }
+}

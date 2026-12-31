@@ -128,8 +128,10 @@ priv fn least_of_first(tree: Tree, p: Printer, data: Node.Data) -> Power {
     }
 }
 
-priv fn least_of_right(operator: Token.Kind) -> Power {
+priv fn least_of_right(p: Printer, operator: Token.Kind) -> Power {
     match operator {
+        // `a && (b && c)` does the same as `a && b && c`.
+        .AndAnd | .OrOr if p.is_compressed => power_of_operator(operator),
         .StarStar => .Exponent,
         .Coalesce => .BitOr,
         _ => Power.of(power_of_operator(operator).index() + 1),

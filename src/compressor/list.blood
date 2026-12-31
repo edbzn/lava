@@ -1,0 +1,285 @@
+/// Lists of statements: neighbors that can become one.
+namespace lava
+
+// Other tools stop at a longer sequence, or a deeper nest of conditions.
+priv const LONGEST_SEQUENCE: u64 = 200
+priv const DEEPEST_NEST: u64 = 100
+
+// The statements so far, and the one that is still open. Only one of `expressions` and `declarators` has items.
+priv struct Joined {
+    out: Vec<NodeId> = [],
+    // The first statement of those that are open.
+    first: Option<NodeId> = .None,
+    expressions: Vec<NodeId> = [],
+    declarators: Vec<NodeId> = [],
+    kind: VariableKind = .Var,
+}
+
+priv fn compress_list(mut c: Compressor, list: ListId, end: ListEnd) -> ListId {
+    let items: Vec<NodeId> = []
+    for id in tree_items(c, list) { push_statement(mut c, id, mut items) }
+    let joined = Joined {}
+    for id in items { join_statement(mut c, id, mut joined) }
+    close_joined(mut c, mut joined)
+    let found = join_tail(mut c, joined.out.view_of(), end)
+    if found.view_of() == c.tree.list(list) { return list }
+    push_run(mut c.tree, found.view_of())
+}
+
+// Without blocks that declare nothing, `;`, and `else` after a jump.
+priv fn push_statement(mut c: Compressor, id: NodeId, mut out: Vec<NodeId>) {
+    match data_at(c, id) {
+        .Empty => (),
+        .Block { body, has_lexical_declaration: false } =>
+            for one in tree_items(c, body) { push_statement(mut c, one, mut out) },
+        .If { condition, consequent, alternate: .Some(other) } => {
+            if data_at(c, other) is .FunctionDeclaration { .. } || !ends_in_jump(c, consequent) { return out.push(id) }
+            change(mut c, id, .If { condition, consequent, alternate: .None })
+            out.push(id)
+            push_statement(mut c, other, mut out)
+        },
+        _ => out.push(id),
+    }
+}
+
+priv fn join_statement(mut c: Compressor, id: NodeId, mut joined: Joined) {
+    match data_at(c, id) {
+        .ExpressionStatement { expression } => {
+            let parts: Vec<NodeId> = []
+            push_expressions(c, expression, mut parts)
+            let used: u64 = 0
+            if joined.declarators.len() > 0 && joined.kind == .Var {
+                while used < parts.len() && declare_value(mut c, parts[used], mut joined) { used += 1 }
+            }
+            if used == parts.len() { return }
+            let is_full = joined.expressions.len() + parts.len() > LONGEST_SEQUENCE
+            if joined.expressions.len() == 0 || is_full {
+                close_joined(mut c, mut joined)
+                joined.first = .Some(id)
+            }
+            for part in parts.view_of()[used..] { joined.expressions.push(part) }
+        },
+        .Variables { declarators, kind } if kind is .Var | .Let | .Const => {
+            if joined.declarators.len() == 0 || joined.kind != kind {
+                close_joined(mut c, mut joined)
+                joined.first = .Some(id)
+                joined.kind = kind
+            }
+            for one in tree_items(c, declarators) { joined.declarators.push(one) }
+        },
+        _ => {
+            close_joined(mut c, mut joined)
+            joined.out.push(id)
+        },
+    }
+}
+
+priv fn close_joined(mut c: Compressor, mut joined: Joined) {
+    let .Some(id) = joined.first else { return }
+    joined.first = .None
+    joined.out.push(id)
+    if joined.declarators.len() > 0 {
+        let declarators = push_run(mut c.tree, joined.declarators.view_of())
+        change(mut c, id, .Variables { declarators, kind: joined.kind })
+        joined.declarators.clear()
+        return
+    }
+    let expression = joined.expressions[0]
+    if joined.expressions.len() > 1 {
+        let expressions = push_run(mut c.tree, joined.expressions.view_of())
+        expression = add_node(mut c, id, .Sequence { expressions })
+    }
+    change(mut c, id, .ExpressionStatement { expression })
+    joined.expressions.clear()
+}
+
+// `var a, b; a = 1` is `var b, a = 1`.
+priv fn declare_value(mut c: Compressor, id: NodeId, mut joined: Joined) -> bool {
+    let .Assignment { target, value, operator: .Assign } = plain_data(c, id) else { return false }
+    if !(data_at(c, target) is .Reference { .. }) { return false }
+    let .Some(variable) = variable_at(c, target) else { return false }
+    // Not all of them, as there may be thousands.
+    let count = joined.declarators.len()
+    for i in (count - std.num.min(count, 50))..count {
+        let .Declarator { target: name, value: .None } = data_at(c, joined.declarators[i]) else { continue }
+        if c.semantics.symbol_of(c.before, name) != .Some(variable) { continue }
+        let one = joined.declarators[i]
+        change(mut c, one, .Declarator { target: name, value: .Some(value) })
+        for at in i + 1..count { joined.declarators[at - 1] = joined.declarators[at] }
+        joined.declarators[count - 1] = one
+        return true
+    }
+    false
+}
+
+// From the last statement to the first, as a `return` takes in what stands before it.
+priv fn join_tail(mut c: Compressor, items: [NodeId], end: ListEnd) -> Vec<NodeId> {
+    // The last statement first.
+    let rest: Vec<NodeId> = []
+    let depth: u64 = 0
+    for i in 0..items.len() {
+        let id = items[items.len() - 1 - i]
+        if rest.len() == 0 && is_needless_end(mut c, id, end) { continue }
+        loop {
+            let has_joined = if depth < DEEPEST_NEST { join_exit(mut c, id, mut rest, end) } else { false }
+            if has_joined { depth += 1 }
+            if !has_joined && !join_next(mut c, id, mut rest) { break }
+        }
+        rest.push(id)
+    }
+    rest.reverse()
+    rest
+}
+
+// Whether the statement can go from the end of the list. `return void a` becomes `a`.
+priv fn is_needless_end(mut c: Compressor, id: NodeId, end: ListEnd) -> bool {
+    match data_at(c, id) {
+        .Return { argument } if end == .Function => {
+            let .Some(value) = argument else { return true }
+            if c.has_async_generator { return false }
+            let .Unary { argument: inner, operator: .Void } = plain_data(c, value) else { return false }
+            if plain_data(c, inner) is .Number { .. } { return true }
+            change(mut c, id, .ExpressionStatement { expression: inner })
+            false
+        },
+        .Continue { label: .None } => end == .Loop,
+        _ => false,
+    }
+}
+
+// `if (a) return b; return c` is `return a ? b : c`, and at the end of a function `if (a) return; b` is `if (!a) b`.
+priv fn join_exit(mut c: Compressor, id: NodeId, mut rest: Vec<NodeId>, end: ListEnd) -> bool {
+    let .If { condition, consequent, alternate: .None } = data_at(c, id) else { return false }
+    if rest.len() > 0 {
+        let next = rest[rest.len() - 1]
+        let is_exit = data_at(c, consequent) is .Return { .. } | .Throw { .. }
+        if is_exit && join_branches(mut c, id, condition, consequent, next) {
+            rest.truncate(rest.len() - 1)
+            return true
+        }
+    }
+    let is_end = match data_at(c, consequent) {
+        .Return { argument: .None } => end == .Function,
+        .Continue { label: .None } => end == .Loop,
+        _ => false,
+    }
+    if !is_end || rest.view_of().any({ one => declares_in_block(c, one) }) { return false }
+    if rest.len() == 0 {
+        change(mut c, id, .ExpressionStatement { expression: condition })
+        return true
+    }
+    let body = rest[0]
+    if rest.len() > 1 {
+        rest.reverse()
+        let list = push_run(mut c.tree, rest.view_of())
+        body = add_node(mut c, rest[0], .Block { body: list, has_lexical_declaration: false })
+    }
+    rest.clear()
+    let opposite = negate(mut c, condition)
+    change(mut c, id, .If { condition: opposite, consequent: body, alternate: .None })
+    visit_if(mut c, id)
+    true
+}
+
+// Puts the statement into the one after it, or the one after it into this one.
+priv fn join_next(mut c: Compressor, id: NodeId, mut rest: Vec<NodeId>) -> bool {
+    if rest.len() == 0 { return false }
+    let next = rest[rest.len() - 1]
+    let is_joined = match data_at(c, id) {
+        .ExpressionStatement { expression } => match data_at(c, next) {
+            .ExpressionStatement { expression: other } => {
+                if count_expressions(c, expression) + count_expressions(c, other) > LONGEST_SEQUENCE { return false }
+                let both = add_sequence(mut c, expression, other)
+                change(mut c, id, .ExpressionStatement { expression: both })
+                true
+            },
+            _ => {
+                let has_room = put_before(mut c, expression, next)
+                if has_room { change(mut c, id, data_at(c, next)) }
+                has_room
+            },
+        },
+        .Variables { declarators, kind } => {
+            match data_at(c, next) {
+                .Variables { declarators: others, kind: other } if kind == other && kind is .Var | .Let | .Const => {
+                    let list = join_lists(mut c, declarators, others)
+                    change(mut c, id, .Variables { declarators: list, kind })
+                    true
+                },
+                .For { clauses, .. } if kind == .Var => {
+                    let is_declared = declare_in_for(mut c, id, declarators, clauses)
+                    if is_declared { change(mut c, id, data_at(c, next)) }
+                    is_declared
+                },
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+    if is_joined { rest.truncate(rest.len() - 1) }
+    is_joined
+}
+
+priv fn count_expressions(c: Compressor, id: NodeId) -> u64 {
+    if plain_data(c, id) is .Sequence { expressions } { c.tree.list(expressions).len() } else { 1 }
+}
+
+priv fn join_lists(mut c: Compressor, first: ListId, last: ListId) -> ListId {
+    let items = tree_items(c, first)
+    for one in tree_items(c, last) { items.push(one) }
+    push_run(mut c.tree, items.view_of())
+}
+
+// Runs `first` in the expression that the statement `next` starts with, if it has one.
+priv fn put_before(mut c: Compressor, first: NodeId, next: NodeId) -> bool {
+    match data_at(c, next) {
+        .Return { argument: .Some(value) } => {
+            let argument = add_sequence(mut c, first, value)
+            change(mut c, next, .Return { argument: .Some(argument) })
+        },
+        .Throw { argument: value } => {
+            let argument = add_sequence(mut c, first, value)
+            change(mut c, next, .Throw { argument })
+        },
+        .If { condition, consequent, alternate } => {
+            let condition = add_sequence(mut c, first, condition)
+            change(mut c, next, .If { condition, consequent, alternate })
+        },
+        .Switch { value, cases, has_lexical_declaration } => {
+            let value = add_sequence(mut c, first, value)
+            change(mut c, next, .Switch { value, cases, has_lexical_declaration })
+        },
+        .For { clauses, .. } => {
+            let .ForClauses { init, condition, update } = data_at(c, clauses) else { return false }
+            let all = first
+            if init is .Some(start) {
+                if data_at(c, start) is .Variables { .. } { return false }
+                all = add_sequence(mut c, first, start)
+            }
+            change(mut c, clauses, .ForClauses { init: .Some(all), condition, update })
+        },
+        .ForIn { target, object, body } => {
+            if data_at(c, target) is .Variables { declarators, kind } {
+                let one = c.tree.list(declarators)[0]
+                // In `for (var a = b in c)` the `b` comes first.
+                if kind != .Var || !(data_at(c, one) is .Declarator { value: .None, .. }) { return false }
+            }
+            let object = add_sequence(mut c, first, object)
+            change(mut c, next, .ForIn { target, object, body })
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn declare_in_for(mut c: Compressor, id: NodeId, declarators: ListId, clauses: NodeId) -> bool {
+    let .ForClauses { init, condition, update } = data_at(c, clauses) else { return false }
+    let list = declarators
+    if init is .Some(start) {
+        let .Variables { declarators: others, kind: .Var } = data_at(c, start) else { return false }
+        list = join_lists(mut c, declarators, others)
+    }
+    let start = add_node(mut c, id, .Variables { declarators: list, kind: .Var })
+    change(mut c, clauses, .ForClauses { init: .Some(start), condition, update })
+    true
+}

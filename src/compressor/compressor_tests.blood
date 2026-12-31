@@ -1,0 +1,195 @@
+namespace lava
+
+priv fn compressed(source: str, options: Options = Options {}) -> str {
+    let printed = try {
+        let tree = parse(std.bytes.of_str(source), options)?
+        let found = analyze(tree)?
+        tree.print_compressed(found)
+    } catch { error => return "${error.kind}" }
+    text_of_print(printed)
+}
+
+priv fn wrong_code(cases: [(str, str)], options: Options = Options {}) -> str {
+    let wrong = ["$from: ${compressed(from, options)}" for (from, to) in cases if compressed(from, options) != to]
+    std.text.join(wrong, "\n")
+}
+
+test "short expressions" {
+    let cases: Vec<(str, str)> = [
+        ("a = true; b = false", "a=!0,b=!1;"),
+        ("a = undefined; b = Infinity", "a=void 0,b=1/0;"),
+        ("a = { undefined, true: b }", "a={undefined:void 0,true:b};"),
+        ("(undefined) => undefined", "e=>e;"),
+        ("undefined = 1; typeof undefined; delete undefined", "undefined=1,typeof undefined,delete undefined;"),
+        ("with (a) b = undefined", "with(a)b=undefined;"),
+        ("() => { eval(a); return () => undefined }", "()=>(eval(a),()=>undefined);"),
+        ("a = !(b == c); a = !(b !== c)", "a=b!=c,a=b===c;"),
+        ("a = !(b < c)", "a=!(b<c);"),
+        ("a = !!!b; a = !!b; a = !!(b < c)", "a=!b,a=!!b,a=b<c;"),
+        ("typeof a === 'b'; typeof a !== typeof b", "typeof a==\"b\",typeof a!=typeof b;"),
+        ("typeof a === 'undefined'; 'undefined' != typeof a", "typeof a>\"u\",typeof a<\"u\";"),
+        ("a === 'b'; a + 'b' === 'c'", "a===\"b\",a+\"b\"==\"c\";"),
+        ("a['b']; a['b-c']; a['0']; a['01']; a['b']?.['c']", "a.b,a[\"b-c\"],a[0],a[\"01\"],a.b?.c;"),
+        ("a = { 'b': 1, '2': 3, 'c-d': 4, ['e']: 5 }", "a={b:1,2:3,\"c-d\":4,e:5};"),
+        ("a = { ['__proto__']: 1 }", "a={[\"__proto__\"]:1};"),
+        ("class A { 'constructor'() { } 'b'() { } 'c' = 1 }", "class A{\"constructor\"(){}b(){}c=1}"),
+        ("({ 'a': b } = c)", "({a:b}=c);"),
+        ("a => { return a }", "e=>e;"),
+        ("a => { return { a } }", "e=>({a:e});"),
+        ("a => { 'use strict'; return a }", "e=>{'use strict';return e};"),
+        ("(a, b) => { a = a + b; b = a - b }", "(e,t)=>{e+=t,t=e-t};"),
+        // Their getters would run in another order or not as often.
+        ("a.b = a.b + c; a = a + b", "a.b=a.b+c,a=a+b;"),
+    ]
+    assert wrong_code(cases) == ""
+}
+
+test "short conditions" {
+    let cases: Vec<(str, str)> = [
+        ("a = !b ? c : d", "a=b?d:c;"),
+        ("a = b ? true : false; a = b ? false : true", "a=!!b,a=!b;"),
+        ("a = b < c ? true : false; a = b == c ? false : true", "a=b<c,a=b!=c;"),
+        ("a = b == c ? true : d; a = b == c ? d : false", "a=b==c||d,a=b==c&&d;"),
+        ("a = b ? false : c; a = b ? c : true", "a=!b&&c,a=!b||c;"),
+        ("a = b ? true : c", "a=b?!0:c;"),
+        ("(a, b) => a ? a : b", "(e,t)=>e||t;"),
+        ("(a, b) => a ? b : a", "(e,t)=>e&&t;"),
+        ("a ? a : b", "a?a:b;"),
+        ("(a, b) => { b ? a = 1 : a = 2 }", "(e,t)=>{e=t?1:2};"),
+        // The functions would get no name.
+        ("(a, b) => { b ? a = () => { } : a = 2 }", "(e,t)=>{t?e=()=>{}:e=2};"),
+        ("(a, b, c) => a ? b ? c : 1 : 1", "(e,t,n)=>e&&t?n:1;"),
+        ("(a, b, c) => a ? 1 : b ? 1 : c", "(e,t,n)=>e||t?1:n;"),
+        ("if (!!a) b", "a&&b;"),
+        ("if (!!a && !(!b || c)) d; ", "a&&!(!b||c)&&d;"),
+        ("if (!!a ?? b) c()", "(!!a??b)&&c();"),
+        ("if (a ? true : b) c()", "(a||b)&&c();"),
+    ]
+    assert wrong_code(cases) == ""
+}
+
+test "short statements" {
+    let cases: Vec<(str, str)> = [
+        ("a; b; { c; { d } } ;;", "a,b,c,d;"),
+        ("{ let a; a }", "{let e;e}"),
+        ("if (a) b", "a&&b;"),
+        ("if (!a) b", "a||b;"),
+        ("if (a) b; else c", "a?b:c;"),
+        ("if (a) { b; c } else { }", "a&&(b,c);"),
+        ("if (a) { } else b", "a||b;"),
+        ("if (a) { }", "a;"),
+        ("if (a) if (b) for (;;);", "if(a&&b)for(;;);"),
+        ("if (a) { if (b) for (;;); } else for (;;) c", "if(a){if(b)for(;;);}else for(;;)c;"),
+        ("if (a) { for (;;) if (b) debugger } else debugger", "if(a){for(;;)if(b)debugger}else debugger;"),
+        ("if (a) { let b }", "if(a){let e}"),
+        ("var a; var b = 1; let c; let d; const e = 1; var f", "var a,b=1;let c,d;const e=1;var f;"),
+        ("var a, b; a = 1; b = 2; c", "var a=1,b=2;c;"),
+        ("var a, b; b = a; a = 1", "var b=a,a=1;"),
+        ("let a; a = 1", "let a;a=1;"),
+        ("while (a) b", "for(;a;)b;"),
+        ("while (true) { b; c }", "for(;;)b,c;"),
+        ("a; while (b) c", "for(a;b;)c;"),
+        ("a; for (b; c; d) e", "for(a,b;c;d)e;"),
+        ("var a; for (var b = 1; c;) d", "for(var a,b=1;c;)d;"),
+        ("var a = 'b' in c; for (; a;) d", "for(var a=(\"b\"in c);a;)d;"),
+        ("a; for (let b = 1; ;) c", "a;for(let e=1;;)c;"),
+        ("a; for (var b in c) d", "for(var b in a,c)d;"),
+        ("a; for (var b = 1 in c) d", "a;for(var b=1 in c)d;"),
+        ("a; for (let b in c) d", "a;for(let e in c)d;"),
+        ("do { a } while (!!b)", "do a;while(b);"),
+        ("a; switch (b) { case 1: c; break; case 2: d; break }", "switch(a,b){case 1:c;break;case 2:d}"),
+        ("a; if (b) debugger; throw c", "if(a,b)debugger;throw c;"),
+        ("a: { b; }", "a:b;"),
+        ("'use strict'; 'a'; b; 'c'", "'use strict';'a';b,\"c\";"),
+        // It would be a declaration.
+        ("if (let[a]) b", "(let)[a]&&b;"),
+        ("try { a } catch { } finally { }", "try{a}catch{}finally{}"),
+        ("if (a) function b() { }", "if(a)function b(){}"),
+    ]
+    assert wrong_code(cases) == ""
+}
+
+test "short ends of functions" {
+    let cases: Vec<(str, str)> = [
+        ("a; b; return c", "return a,b,c;"),
+        ("if (a) return b; return c", "return a?b:c;"),
+        ("if (a) return b; else return c", "return a?b:c;"),
+        ("if (a) { b; return c } d; return e", "return a?(b,c):(d,e);"),
+        ("if (a) return; return b", "return a?void 0:b;"),
+        ("if (a) return b; if (c) return d; return e", "return a?b:c?d:e;"),
+        ("if (a) throw b; throw c", "throw a?b:c;"),
+        ("if (a) throw b; return c", "if(a)throw b;return c;"),
+        ("if (a) return b; else { c; d }", "if(a)return b;c,d;"),
+        ("a; return", "a;"),
+        ("return void a()", "a();"),
+        ("return undefined", ""),
+        ("if (a) return; b; c", "a||(b,c);"),
+        ("if (!a) return; for (;;) b", "if(a)for(;;)b;"),
+        ("if (a) return; for (;;); debugger", "if(!a){for(;;);debugger}"),
+        ("if (a) return; let b; b()", "if(a)return;let e;e();"),
+        ("if (a) return; function b() { } b()", "if(a)return;function e(){}e();"),
+        ("if (a) return", "a;"),
+        ("for (;;) { if (a) continue; b }", "for(;;)a||b;"),
+        ("for (;;) { a; continue }", "for(;;)a;"),
+        ("a: for (;;) { for (;;) { b; continue a } }", "a:for(;;)for(;;){b;continue a}"),
+    ]
+    assert wrong_code(cases, Options { goal: .FunctionBody }) == ""
+    // The second waits for its value.
+    let generator = "async function* f() { if (a) return; return undefined }"
+    assert compressed(generator) == "async function*f(){if(!a)return void 0}"
+}
+
+test "a value does not become a place" {
+    let cases: Vec<(str, str)> = [
+        ("(0, a.b)()", "(0,a.b)();"),
+        ("(0, eval)('a')", "(0,eval)(\"a\");"),
+        ("(a.b)()", "a.b();"),
+        ("(a => { return a.b })(c)()", "(e=>e.b)(c)();"),
+    ]
+    assert wrong_code(cases) == ""
+}
+
+test "names that are gone take no short name" {
+    let cases: Vec<(str, str)> = [
+        ("(a, b) => { a = a + b; { var c } }", "(e,t)=>{e+=t;var n};"),
+        ("export let a = 1; let b; b", "export let a=1;let e;e;"),
+    ]
+    assert wrong_code(cases, Options { goal: .Module }) == ""
+}
+
+test "comments of tools stay with their code" {
+    let cases: Vec<(str, str)> = [
+        ("a; var b = /* @__PURE__ */ c()", "a;var b=/* @__PURE__ */c();"),
+        ("if (/* @__PURE__ */ a()) b", "/* @__PURE__ */a()&&b;"),
+        ("a = !(/* @__PURE__ */ b()) ? /* @__PURE__ */ c() : d", "a=/* @__PURE__ */b()?d:c();"),
+        ("/*! a */ b; /*! c */ d", "/*! a */b,d;/*! c */"),
+    ]
+    assert wrong_code(cases) == ""
+}
+
+test "long lists take no more time for each statement" {
+    let parts = [
+        "a;", "var a;", "let_ = 1;", "if (a) b;", "if (a) return b;", "if (a) return;", "a = !b;", "{ a }",
+        "var a, b; a = 1;", "for (;;) { a; continue }", "if (a) return b; else c;",
+    ]
+    for part in parts {
+        let code = compressed(std.text.repeat(part, 50_000), Options { goal: .FunctionBody })
+        let _ = parse(std.bytes.of_str(code), Options { goal: .FunctionBody })?
+    }
+    for next in [" + b", " && b", " || !b", ", b", " + 'b'", ".b", "['b']"] {
+        let code = compressed("if (a${std.text.repeat(next, 100_000)}) c()")
+        let _ = parse(std.bytes.of_str(code))?
+    }
+}
+
+test "code that is nested to the limit is not too deep to compress" {
+    let wrong: Vec<str> = []
+    for form in NESTED {
+        let depth: u64 = 1
+        while !(error_of(nested(form, depth), .Script) is .Some(_)) && depth < 20_000 { depth += depth / 10 + 1 }
+        while error_of(nested(form, depth), .Script) is .Some(_) { depth -= depth / 10 + 1 }
+        let code = compressed(nested(form, depth))
+        if error_of(code, .Script) is .Some(error) { wrong.push("${form.0}: ${error.kind}") }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}

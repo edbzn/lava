@@ -1,0 +1,26 @@
+namespace lava.race.compressor
+
+// The time from source to compressed code. Prints the size of the code too, and writes it to the second argument.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, lava.Error } {
+    let args = std.os.args()
+    let source = std.sys.Fs.read(args[0])?
+    let options = lava.race.options_of(args[0])
+    let line = lava.race.time("compress", { => compress(source, options)? }, { found => found.2.code.len() })?
+    std.sys.Stdio.write_out(line)?
+    if args.len() > 1 {
+        let (_, _, printed) = compress(source, options)?
+        std.sys.Fs.write(args[1], printed.code.view_of().to_vec())?
+    }
+    0
+}
+
+@inline(always)
+priv fn compress(
+    source: [u8],
+    options: lava.Options,
+) -> (lava.Tree, lava.Semantics, lava.Printed) fails { lava.Error } {
+    let tree = lava.parse(source, options)?
+    let found = lava.analyze(tree)?
+    let printed = tree.print_compressed(found)
+    (move tree, move found, move printed)
+}

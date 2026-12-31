@@ -73,7 +73,7 @@ priv fn print_rest(tree: Tree, mut p: Printer, id: NodeId) {
     match data_of(tree, id) {
         .Binary { right, operator, .. } | .Logical { right, operator, .. } => {
             put_spaced(mut p, operator.name())
-            print_node(tree, mut p, right, least_of_right(operator))
+            print_node(tree, mut p, right, least_of_right(p, operator))
         },
         .Assignment { value, operator, .. } => {
             put_spaced(mut p, operator.name())
@@ -154,7 +154,13 @@ priv fn print_typed_rest(tree: Tree, mut p: Printer, id: NodeId) {
 // A node without a first part.
 priv fn print_first(tree: Tree, mut p: Printer, id: NodeId) {
     match data_of(tree, id) {
-        .Reference { .. } | .Binding { .. } => put_variable(tree, mut p, id),
+        .Reference { .. } | .Binding { .. } => {
+            // `let[a]` would declare something. The compressor can move it to the start of a statement.
+            let is_let = p.is_compressed && is_at_start(p, true) && (tree.text(id) ?? b"") == b"let"
+            if is_let { put(mut p, "(") }
+            put_variable(tree, mut p, id)
+            if is_let { put(mut p, ")") }
+        },
         .Name { .. } | .PrivateName { .. } | .Label { .. } | .This | .Super | .Null | .True | .False | .BigInt
         | .TemplateElement { .. } | .TypeName { .. } | .KeywordType { .. } | .JsxName | .JsxText { .. }
         | .JsxString { .. } | .Skipped =>
