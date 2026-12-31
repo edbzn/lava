@@ -128,16 +128,12 @@ priv fn print_typed_rest(tree: Tree, mut p: Printer, id: NodeId) {
 priv fn print_first(tree: Tree, mut p: Printer, id: NodeId) {
     match data_of(tree, id) {
         .Reference { .. } | .Binding { .. } => put_variable(tree, mut p, id),
-        .Name { .. } | .PrivateName { .. } | .Label { .. } | .String { .. }
-        | .This | .Super | .Null | .True | .False | .BigInt | .TemplateElement { .. } | .TypeName { .. }
-        | .KeywordType { .. } | .JsxName | .JsxText { .. } | .JsxString { .. } | .Skipped =>
+        .Name { .. } | .PrivateName { .. } | .Label { .. } | .This | .Super | .Null | .True | .False | .BigInt
+        | .TemplateElement { .. } | .TypeName { .. } | .KeywordType { .. } | .JsxName | .JsxText { .. }
+        | .JsxString { .. } | .Skipped =>
             put_source(tree, mut p, id),
-        .Number { .. } => {
-            put_source(tree, mut p, id)
-            let node = tree.node(id)
-            let text = tree.source[node.start.to_u64()..node.end.to_u64()]
-            if text.all({ c => std.text.is_ascii_digit(c) || c == '_' }) { p.whole_end = p.out.len() }
-        },
+        .String { .. } => print_string(tree, mut p, id),
+        .Number { value } => print_number(tree, mut p, id, value),
         .RegExp { .. } => {
             put_source(tree, mut p, id)
             p.regexp_end = p.out.len()

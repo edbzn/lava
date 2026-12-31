@@ -69,9 +69,9 @@ test "what others can see keeps its name" {
     let script: Vec<(str, str)> = [
         ("let one; var two; function three() { } class Four { }", "let one;var two;function three(){}class Four{}"),
         ("{ let one; function two() { } }", "{let e;function two(){}}"),
-        ("(one) => { eval('one') }", "one=>{eval('one')};"),
-        ("(one) => { (two) => { eval('one') }; (three) => three }", "one=>{two=>{eval('one')};e=>e};"),
-        ("(one) => { (0, eval)('one') }", "e=>{(0,eval)('one')};"),
+        ("(one) => { eval('one') }", "one=>{eval(\"one\")};"),
+        ("(one) => { (two) => { eval('one') }; (three) => three }", "one=>{two=>{eval(\"one\")};e=>e};"),
+        ("(one) => { (0, eval)('one') }", "e=>{(0,eval)(\"one\")};"),
         ("(one, two) => { with (one) { two; (three) => three } }", "(one,two)=>{with(one){two;e=>e}};"),
         ("function f() { var arguments; return arguments }", "function f(){var arguments;return arguments}"),
     ]
@@ -82,9 +82,10 @@ test "what others can see keeps its name" {
         ("export function one(two) { }", "export function one(e){}"),
         ("export default function one() { one }", "export default function e(){e}"),
         ("let one, two; export { one, two as three }", "let e,t;export{e as one,t as three};"),
-        ("export { one } from 'two'", "export{one}from'two';"),
-        ("import one, { two, three as four } from 'a'; one, two, four", "import e,{two as t,three as n}from'a';e,t,n;"),
-        ("import * as one from 'two'; one.three", "import*as e from'two';e.three;"),
+        ("export { one } from 'two'", "export{one}from\"two\";"),
+        ("import one, { two, three as four } from 'a'; one, two, four",
+            "import e,{two as t,three as n}from\"a\";e,t,n;"),
+        ("import * as one from 'two'; one.three", "import*as e from\"two\";e.three;"),
         ("export let one = () => { let two; two }", "export let one=()=>{let e;e};"),
     ]
     assert wrong_names(module, Options { goal: .Module }) == ""
@@ -94,7 +95,7 @@ test "the parameters of a function body keep their names" {
     let tree = parse(b"let one = require('a'); exports.b = one", Options { goal: .FunctionBody })?
     let found = analyze(tree, .Some(["exports", "require"]))?
     let printed = tree.print_mangled(found, PrintOptions { is_minified: true })
-    assert text_of_print(printed) == "let e=require('a');exports.b=e;"
+    assert text_of_print(printed) == "let e=require(\"a\");exports.b=e;"
 }
 
 test "a component keeps its name" {

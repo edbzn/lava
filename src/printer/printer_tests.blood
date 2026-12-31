@@ -35,16 +35,16 @@ test "tokens that would become another one stay apart" {
         ("/a/ in b", "/a/ in b;"),
         ("/a/g in b", "/a/g in b;"),
         ("1 .a", "1 .a;"),
-        ("1_0 .a", "1_0 .a;"),
-        ("1..a", "1..a;"),
+        ("1_0 .a", "10 .a;"),
+        ("1..a", "1 .a;"),
         ("1.5.a", "1.5.a;"),
-        ("0x1.a", "0x1.a;"),
+        ("0x1.a", "1 .a;"),
         ("a < !--b", "a<! --b;"),
         ("typeof a", "typeof a;"),
         ("typeof(a)", "typeof(a);"),
         ("void 0", "void 0;"),
         ("a in b", "a in b;"),
-        ("'a' in b", "'a'in b;"),
+        ("'a' in b", "\"a\"in b;"),
         ("a ? .5 : 1", "a?.5:1;"),
         ("var \\u0061 = 1", "var \\u0061=1;"),
         ("var é", "var é;"),
@@ -53,6 +53,62 @@ test "tokens that would become another one stay apart" {
     assert std.text.join(wrong, "\n") == ""
     assert minified("a < <b/>", Options { has_jsx: true }) == "a< <b/>;"
     assert minified("a! = b; a! == b", TYPED) == "a! =b;a! ==b;"
+}
+
+test "short numbers" {
+    let cases: Vec<(str, str)> = [
+        ("0", "0"),
+        ("0.0", "0"),
+        ("0x10", "16"),
+        ("0b11", "3"),
+        ("017", "15"),
+        ("1_000", "1e3"),
+        ("100", "100"),
+        ("1000", "1e3"),
+        ("1200", "1200"),
+        ("0.5", ".5"),
+        ("1.50", "1.5"),
+        ("0.001", ".001"),
+        ("0.0001", "1e-4"),
+        ("0.00015", "15e-5"),
+        ("1.5e-9", "15e-10"),
+        ("1.5e9", "15e8"),
+        ("12345.678", "12345.678"),
+        ("4294967295", "4294967295"),
+        ("0xffffffffffff", "0xffffffffffff"),
+        ("18446744073709551616", "18446744073709552e3"),
+        ("9007199254740993", "9007199254740992"),
+        ("5e-324", "5e-324"),
+        ("1.7976931348623157e308", "17976931348623157e292"),
+        ("1e400", "1e999"),
+        ("0x10n", "0x10n"),
+    ]
+    let wrong = ["$from: ${minified(from)}" for (from, to) in cases if minified(from) != "$to;"]
+    assert std.text.join(wrong, "\n") == ""
+    assert pretty("0x10") == "0x10;\n"
+}
+
+test "short strings" {
+    let cases: Vec<(str, str)> = [
+        (r#"a = '\x61\u0062\u{63}'"#, r#"a="abc";"#),
+        (r#"a = '\u00e9\ud83d\ude00'"#, r#"a="é😀";"#),
+        (r#"a = '"'"#, r#"a='"';"#),
+        (r#"a = "\"'""#, r#"a="\"'";"#),
+        (r#"a = '\'\''"#, r#"a="''";"#),
+        (r#"a = '\n\r\t\\\v'"#, "a=\"\\n\\r\t\\\\\u{b}\";"),
+        (r#"a = '\0\x001'"#, r#"a="\0\x001";"#),
+        (r#"a = '\u2028\u2029\ufeff'"#, r#"a="\u2028\u2029\ufeff";"#),
+        (r#"a = '\ud83d-\ude00'"#, r#"a="\ud83d-\ude00";"#),
+        ("a = 'b\\\nc'", r#"a="bc";"#),
+        // An HTML file would end the script there.
+        (r#"a = '<\/script><\/SCRIPT><\/scrip'"#, r#"a="<\/script><\/SCRIPT></scrip";"#),
+        (r#"a = '<!-- -->'"#, r#"a="\x3c!-- --\x3e";"#),
+        // Another text would be another directive.
+        (r#"'use\x20strict'; 'a'"#, r#"'use\x20strict';'a';"#),
+    ]
+    let wrong = ["$from: ${minified(from)}" for (from, to) in cases if minified(from) != to]
+    assert std.text.join(wrong, "\n") == ""
+    assert pretty("a = '\\x61'") == "a = '\\x61';\n"
 }
 
 test "minified code keeps the semicolons that it needs" {
@@ -91,7 +147,7 @@ test "comments that tools read" {
     // A line comment may not swallow the call.
     assert minified("return_ = // #__PURE__\n b()") == "return_=/* #__PURE__*/b();"
     assert minified("a = /* @__PURE__ */\n  new b") == "a=/* @__PURE__ */new b();"
-    assert minified("import(/* webpackChunkName: 'a' */ 'b')") == "import(/* webpackChunkName: 'a' */'b');"
+    assert minified("import(/* webpackChunkName: 'a' */ 'b')") == "import(/* webpackChunkName: 'a' */\"b\");"
     assert minified("a; // b\n/* c */ d /** e */") == "a;d;"
     assert minified("/*! a */ b(/*! c */); d") == "/*! a */b();/*! c */d;"
     assert minified("a //! b") == "a;//! b\n"
@@ -108,8 +164,8 @@ test "erased types" {
         ("type A = b; interface C { } declare let d: e; f", "f;"),
         ("a!.b; a satisfies b; a<b>(c); new a<b>", "a.b;a;a(c);new a();"),
         ("a?.<b>(c); a?.b!.c", "a?.(c);a?.b.c;"),
-        ("import type a from 'b'; import { type c, d } from 'e'", "import{d}from'e';"),
-        ("import { type a } from 'b'", "import{}from'b';"),
+        ("import type a from 'b'; import { type c, d } from 'e'", "import{d}from\"e\";"),
+        ("import { type a } from 'b'", "import{}from\"b\";"),
         ("export type { a }; export { type b, c }; let b, c", "export{c};let b,c;"),
         ("class A<T> extends B<T> implements C { private a: b; declare c: d }", "class A extends B{a}"),
         ("class A { a?(): b; c(): d; c() { } }", "class A{c(){}}"),
@@ -117,7 +173,7 @@ test "erased types" {
         // They would start a block, a function declaration and a directive.
         ("a = () => <b>{ c: 1 }", "a=()=>({c:1});"),
         ("<a>function () { }", "(function(){});"),
-        ("'use strict' as a", "('use strict');"),
+        ("'use strict' as a", "(\"use strict\");"),
         ("if (a) b; else c as d", "if(a)b;else c;"),
         ("namespace a { type b = c }", ""),
         ("let a; enum b { }", "not at 7"),
@@ -171,7 +227,7 @@ test "a source map" {
     let source = std.bytes.of_str("let a =\n  '😀' + b")
     let tree = parse(source)?
     let printed = tree.print(PrintOptions { is_minified: true, has_mappings: true })
-    assert text_of_print(printed) == "let a='😀'+b;"
+    assert text_of_print(printed) == "let a=\"😀\"+b;"
     let map = printed.source_map(tree, "a.js")
     assert map.starts_with("{\"version\":3,\"sources\":[\"a.js\"],\"sourcesContent\":[\"let a =")
     assert map.ends_with("\"names\":[],\"mappings\":\"AAAA,IAAI,EACF,KAAO\"}")

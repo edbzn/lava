@@ -39,8 +39,9 @@ priv fn print_statement(tree: Tree, mut p: Printer, id: NodeId) {
             print_expression_statement(tree, mut p, expression)
             end_line(mut p)
         },
+        // With an escape or without one it would be another directive.
         .Directive { expression } => {
-            print_node(tree, mut p, expression)
+            put_source(tree, mut p, expression)
             end_line(mut p)
         },
         .Variables { .. } => {

@@ -1,0 +1,174 @@
+/// The shortest text of numbers and strings.
+namespace lava
+
+priv fn print_number(tree: Tree, mut p: Printer, id: NodeId, value: NumberValue) {
+    let node = tree.node(id)
+    let text = tree.source[node.start.to_u64()..node.end.to_u64()]
+    if !p.is_minified || is_short_number(text) { return put_number(mut p, text) }
+    put_number(mut p, short_number(value.to_f64()).view_of())
+}
+
+@inline
+priv fn put_number(mut p: Printer, text: [u8]) {
+    put(mut p, text)
+    if text.all({ c => std.text.is_ascii_digit(c) || c == '_' }) { p.whole_end = p.out.len() }
+}
+
+// As most are.
+@inline
+priv fn is_short_number(text: [u8]) -> bool {
+    text.len() == 1 || (text.len() <= 3 && text[0] != '0' && text.all({ c => std.text.is_ascii_digit(c) }))
+}
+
+// https://tc39.es/ecma262/#sec-literals-numeric-literals
+priv fn short_number(value: f64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if std.f64.is_infinite(value) {
+        out.push_str("1e999")
+        return out
+    }
+    // `1.5e-7`, `1000.0` or `0.5`, with no more digits than the number needs.
+    let text = std.bytes.of_str("$value")
+    let digits: Vec<u8> = []
+    // The value is 0.DIGITS * 10 ** point.
+    let point: i64 = 0
+    let has_point = false
+    let at: u64 = 0
+    while at < text.len() && text[at] != 'e' {
+        let c = text[at]
+        at += 1
+        if c == '.' {
+            has_point = true
+            continue
+        }
+        if c == '0' && digits.len() == 0 {
+            if has_point { point -= 1 }
+            continue
+        }
+        digits.push(c)
+        if !has_point { point += 1 }
+    }
+    if at < text.len() {
+        let is_negative = text[at + 1] == '-'
+        let exponent: i64 = 0
+        for c in text.view_of()[at + (if is_negative { 2u64 } else { 1u64 })..] {
+            exponent = exponent * 10 + (c - '0').to_i64()
+        }
+        point += if is_negative { -exponent } else { exponent }
+    }
+    while digits.len() > 0 && digits[digits.len() - 1] == '0' { digits.truncate(digits.len() - 1) }
+    if digits.len() == 0 {
+        out.push_byte('0')
+        return out
+    }
+    let count = digits.len().to_i64()
+    if point >= count {
+        out.push_bytes(digits.view_of())
+        let zeros = (point - count).to_u64()
+        if zeros < 3 { for _ in 0..zeros { out.push_byte('0') } } else { out.push_str("e$zeros") }
+        // Below 2 ** 64 all of its bits fit.
+        if out.len() > 11 && value < 18446744073709551616.0 {
+            let hex = "0x${std.text.fmt_hex_u64(value.to_u64(), 1)}"
+            if hex.len() < out.len() {
+                out.clear()
+                out.push_str(hex)
+            }
+        }
+        return out
+    }
+    if point > 0 {
+        out.push_bytes(digits.view_of()[0..point.to_u64()])
+        out.push_byte('.')
+        out.push_bytes(digits.view_of()[point.to_u64()..])
+        return out
+    }
+    let power = std.bytes.Bytes.new()
+    power.push_bytes(digits.view_of())
+    power.push_str("e-")
+    power.push_i64(count - point)
+    out.push_byte('.')
+    for _ in 0..(-point).to_u64() { out.push_byte('0') }
+    out.push_bytes(digits.view_of())
+    if power.len() < out.len() { power } else { out }
+}
+
+priv fn print_string(tree: Tree, mut p: Printer, id: NodeId) {
+    if p.is_minified && tree.text(id) is .Some(value) { put_string(mut p, value) } else { put_source(tree, mut p, id) }
+}
+
+// Writes a string with the quotes that need fewer escapes, and `"` if both need as many. `value` is that of
+// `Tree.text`.
+// Only what has to be is escaped, so all other letters are written as UTF-8.
+// https://tc39.es/ecma262/#sec-literals-string-literals
+priv fn put_string(mut p: Printer, value: [u8]) {
+    let doubles: u64 = 0
+    let singles: u64 = 0
+    let is_plain = true
+    for c in value {
+        if !NEEDS_CARE.contains(c) { continue }
+        match c {
+            '"' => doubles += 1,
+            '\'' => singles += 1,
+            _ => is_plain = false,
+        }
+    }
+    let quote: u8 = if doubles > singles { '\'' } else { '"' }
+    p.out.push_byte(quote)
+    if is_plain && std.num.min(doubles, singles) == 0 {
+        p.out.push_bytes(value)
+    } else {
+        let from: u64 = 0
+        for at in 0..value.len() {
+            let c = value[at]
+            if !NEEDS_CARE.contains(c) { continue }
+            let (text, length) = escape_of(value, at, quote)
+            if length == 0 { continue }
+            p.out.push_bytes(value[from..at])
+            p.out.push_str(text)
+            from = at + length
+        }
+        p.out.push_bytes(value[from..])
+    }
+    p.out.push_byte(quote)
+}
+
+priv const NEEDS_CARE: std.bytes.ByteSet = std.bytes.ByteSet.of(b"\"'\\\n\r\0<-\xE2\xED\xEF")
+
+// What stands for the bytes at `at`, and how many of them, or 0 if they may stay.
+priv fn escape_of(value: [u8], at: u64, quote: u8) -> (str, u64) {
+    let rest = value[at..]
+    match rest[0] {
+        '\\' => ("\\\\", 1),
+        '\n' => ("\\n", 1),
+        '\r' => ("\\r", 1),
+        // Before a digit `\0` would be another escape.
+        0 => (if rest.len() > 1 && std.text.is_ascii_digit(rest[1]) { "\\x00" } else { "\\0" }, 1),
+        '"' | '\'' => if rest[0] == quote { (if quote == '"' { "\\\"" } else { "\\'" }, 1) } else { ("", 0) },
+        // These would end the code or start a comment in an HTML file.
+        '<' => {
+            if std.bytes.starts_with(rest, b"<!--") { return ("\\x3c", 1) }
+            let is_script = rest.len() >= 8 && rest[1] == '/' && is_script_word(rest[2..8])
+            if is_script { ("<\\", 1) } else { ("", 0) }
+        },
+        '-' => if std.bytes.starts_with(rest, b"-->") { ("--\\x3e", 3) } else { ("", 0) },
+        // U+2028 and U+2029 end a line for older engines, and U+FEFF is easily lost.
+        0xE2 => {
+            if !is_separator(value, at) { return ("", 0) }
+            (if rest[2] == 0xA8 { "\\u2028" } else { "\\u2029" }, 3)
+        },
+        0xEF => if std.bytes.starts_with(rest, b"\xEF\xBB\xBF") { ("\\ufeff", 3) } else { ("", 0) },
+        // A lone surrogate, which UTF-8 can not hold.
+        0xED => {
+            if rest.len() < 3 || rest[1] < 0xA0 { return ("", 0) }
+            let unit = 0xD000u64 | ((rest[1] & 0x3F).to_u64() << 6) | (rest[2] & 0x3F).to_u64()
+            ("\\u${std.text.fmt_hex_u64(unit, 4)}", 3)
+        },
+        _ => ("", 0),
+    }
+}
+
+priv fn is_script_word(text: [u8]) -> bool {
+    let word = b"script"
+    for i in 0..6 { if text[i] | 0x20 != word[i] { return false } }
+    true
+}

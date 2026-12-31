@@ -55,8 +55,9 @@ priv struct Printer {
     short: ShortNames,
 }
 
-/// The source text of `tree`. It gives the same tree when parsed again with the same options. Literals and names are
-/// copied from the source, so escapes stay as they are. Parentheses stay too.
+/// The source text of `tree`. It gives the same tree when parsed again with the same options. Names, templates and
+/// RegExp literals are copied from the source, so escapes stay as they are. Parentheses stay too. Minified code has the
+/// shortest text for each number and string, with letters in UTF-8 instead of escapes.
 pub fn Tree.print(tree: Tree, options: PrintOptions = PrintOptions {}) -> Printed {
     let printer = print_program(tree, options, false, ShortNames {})
     let Printer { out, mappings, .. } = move printer

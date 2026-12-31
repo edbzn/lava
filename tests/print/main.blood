@@ -5,6 +5,8 @@ priv fn plain(node: lava.Node) -> lava.Node.Data {
     match node.data {
         .RegExp { flags_start } => .RegExp { flags_start: flags_start - node.start },
         .Instantiation { expression, arguments, .. } => .Instantiation { expression, arguments, types_start: 0 },
+        // The printer writes the same value with other escapes.
+        .String { .. } => .String { has_escape: false },
         data => data,
     }
 }

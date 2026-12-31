@@ -173,8 +173,7 @@ oxc runs in its faster mode when only parsing is timed, without hashes of names.
 `with_check_syntax_error(true)`.
 
 For short names, both parse, find scopes, choose the names and print without white space, from source to code. Both keep the comments that
-licenses and tools need. lava leaves escapes in strings and hexadecimal numbers as they are. oxc writes them shorter, which is why its code is smaller for
-@babel/standalone and three.
+licenses and tools need, and both write the shortest text for each number and string.
 
 `checker.ts` and the files of Excalidraw come from
 [bench-javascript-parser](https://github.com/oxc-project/bench-javascript-parser) and [Excalidraw](https://github.com/excalidraw/excalidraw).
