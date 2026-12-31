@@ -74,7 +74,8 @@ let printed = tree.print_mangled(lava.analyze(tree)?, lava.PrintOptions { is_min
 printed.code // function area(e,t){return e*t}
 ```
 
-It takes JavaScript only. Exports, the globals of a script, and all that `eval` or `with` can see keep their names.
+It takes JavaScript only. Exports, the globals of a script, and all that `eval` or `with` can see keep their names. A source
+map has the names of the source.
 
 `tree.print_compressed()` shortens expressions and statements too, and drops code that never runs and variables that
 nothing reads:

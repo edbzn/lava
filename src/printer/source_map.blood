@@ -24,31 +24,69 @@ priv fn move_to(mut place: MapPoint, text: [u8], to: u64) {
     }
 }
 
+// The line and column of any place in a text. Most places come after the last one. For the others it keeps one of each
+// `STEP` bytes that it passed.
+priv struct MapCursor {
+    text: view [u8],
+    place: MapPoint = MapPoint {},
+    passed: Vec<MapPoint> = [],
+}
+
+priv const STEP: u64 = 1024
+
+priv fn find_place(mut cursor: MapCursor, to: u64) -> MapPoint {
+    if to < cursor.place.at {
+        let next = cursor.passed.view_of().partition_point { one => one.at <= to }
+        cursor.place = if next > 0 { cursor.passed[next - 1] } else { MapPoint {} }
+    }
+    loop {
+        let count = cursor.passed.len()
+        let known = if count > 0 { cursor.passed[count - 1].at } else { 0 }
+        if to < known + STEP { break }
+        move_to(mut cursor.place, cursor.text, known + STEP)
+        cursor.passed.push(cursor.place)
+    }
+    move_to(mut cursor.place, cursor.text, to)
+    cursor.place
+}
+
+/// The parts of a source map that say where the code comes from: https://tc39.es/ecma426/#sec-source-map-format.
+pub struct EncodedMappings {
+    pub mappings: std.bytes.Bytes,
+    /// The names in the source of variables that have another one in the printed code.
+    pub names: Vec<str>,
+}
+
 /// The source map of printed code, as JSON. The code must be printed from `tree` with `PrintOptions.has_mappings`.
 /// `path` is the path of the source, as seen from the map.
 pub fn Printed.source_map(printed: Printed, tree: Tree, path: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(printed.mappings.len() * 6 + tree.source.len() + 100)
+    let EncodedMappings { mappings, names } = printed.encode_mappings(tree)
+    let out = std.bytes.Bytes.with_capacity(mappings.len() + tree.source.len() + 100)
     out.push_str("{\"version\":3,\"sources\":[")
     out.push_str(std.json.encode(path))
     out.push_str("],\"sourcesContent\":[")
     out.push_str(std.json.encode(std.text.from_utf8_lossy(tree.source)))
-    out.push_str("],\"names\":[],\"mappings\":\"")
-    push_mappings(printed, tree.source, mut out)
+    out.push_str("],\"names\":")
+    out.push_str(std.json.encode(names))
+    out.push_str(",\"mappings\":\"")
+    out.push_bytes(mappings.view_of())
     out.push_str("\"}")
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn push_mappings(printed: Printed, source: [u8], mut out: std.bytes.Bytes) {
-    let code = printed.code.view_of()
-    let (here, there) = (MapPoint {}, MapPoint {})
+/// The mappings of `Printed.source_map` alone, for a source map with other fields.
+pub fn Printed.encode_mappings(printed: Printed, tree: Tree) -> EncodedMappings {
+    let out = std.bytes.Bytes.with_capacity(printed.mappings.len() * 6)
+    let names: Vec<str> = []
+    let numbers: Map<str, i64> = Map.new()
+    let last_name: i64 = 0
+    let here = MapPoint {}
+    let cursor = MapCursor { text: tree.source }
     let (last_here, last_there) = (MapPoint {}, MapPoint {})
     let is_first = true
     for one in printed.mappings {
-        let to = one.source.to_u64()
-        // The printer keeps the order of the source.
-        if to < there.at { continue }
-        move_to(mut here, code, one.at.to_u64())
-        move_to(mut there, source, to)
+        move_to(mut here, printed.code.view_of(), one.at.to_u64())
+        let there = find_place(mut cursor, one.source.to_u64())
         let is_same_line = here.line == last_here.line
         for _ in last_here.line..here.line { out.push_byte(';') }
         if is_same_line && !is_first { out.push_byte(',') }
@@ -57,10 +95,30 @@ priv fn push_mappings(printed: Printed, source: [u8], mut out: std.bytes.Bytes) 
         push_vlq(mut out, 0)
         push_vlq(mut out, there.line - last_there.line)
         push_vlq(mut out, there.column - last_there.column)
+        if one.is_renamed {
+            let name = name_at(tree.source, one.source.to_u64())
+            let number = numbers.get(name) ?? names.len().to_i64()
+            if number == names.len().to_i64() {
+                names.push(name.clone())
+                numbers.insert(name, number)
+            }
+            push_vlq(mut out, number - last_name)
+            last_name = number
+        }
         last_here = here
         last_there = there
         is_first = false
     }
+    EncodedMappings { mappings: move out, names: move names }
+}
+
+priv fn name_at(source: [u8], start: u64) -> str {
+    let end = word_end(source, start)
+    let is_plain = end == source.len() || (source[end] != '\\' && source[end] < 0x80)
+    if is_plain { return std.text.from_utf8_lossy(source[start..end]) }
+    // The parser read this word, so it can not fail.
+    let name = plain_word(source, start) catch { Error { .. } => std.bytes.Bytes.new() }
+    std.text.from_utf8_lossy(name.view_of())
 }
 
 priv const BASE64: [u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"

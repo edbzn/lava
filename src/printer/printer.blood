@@ -19,6 +19,8 @@ pub struct PrintOptions {
 pub struct Mapping {
     pub at: u32,
     pub source: u32,
+    /// True if both places have the name of a variable, and it is another one in the printed code.
+    pub is_renamed: bool = false,
 }
 
 pub struct Printed {
@@ -145,8 +147,15 @@ priv fn print_hashbang(tree: Tree, mut p: Printer) {
 // Writes a token, after a space if it would become another one together with what stands before.
 @inline
 priv fn put(mut p: Printer, text: [u8]) {
-    if touches(p, text) { p.out.push_byte(' ') }
+    if touches(p, text) { separate(mut p) }
     p.out.push_bytes(text)
+}
+
+priv fn separate(mut p: Printer) {
+    // The last mapping may be that of the token to come.
+    let count = p.mappings.len()
+    if count > 0 && p.mappings[count - 1].at.to_u64() == p.out.len() { p.mappings[count - 1].at += 1 }
+    p.out.push_byte(' ')
 }
 
 @inline
@@ -211,6 +220,8 @@ priv fn put_variable(tree: Tree, mut p: Printer, id: NodeId) {
     let name = p.short.names[p.short.links[id.index()].to_u64() - 1]
     let bytes = bytes_of_name(name)
     put(mut p, bytes[0..length_of(name)])
+    // `begin` was here with the same node.
+    if p.has_mappings && p.mappings.len() > 0 { p.mappings[p.mappings.len() - 1].is_renamed = true }
 }
 
 @inline

@@ -1,15 +1,29 @@
 namespace lava.source_maps
 
-/// Prints each file of the list, and writes its code and its source map next to each other.
+/// Prints each file of the list, and writes its code and its source map next to each other. JavaScript also with short
+/// names, and compressed.
 pub fn main() -> u8 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, lava.Error } {
+    let form = lava.PrintOptions { is_minified: true, has_mappings: true }
     for line in std.sys.Fs.read_text("target/source-maps/list.txt")?.lines() {
         let parts = line.split(" ")
         let source = std.sys.Fs.read(parts[0])?
         let dialect = if parts[0].ends_with(".js") { "JavaScript" } else { "TypeScript" }
         let tree = lava.parse(source, lava.trees.options_of(parts[0], parts[2], dialect))?
-        let printed = tree.print(lava.PrintOptions { is_minified: true, has_mappings: true })
-        std.sys.write_text(parts[1], std.text.from_utf8_slice(printed.code.view_of())?)?
-        std.sys.write_text("${parts[1]}.map", printed.source_map(tree, parts[0]))?
+        write(tree, tree.print(form), parts[0], parts[1])?
+        if tree.dialect != .JavaScript { continue }
+        let found = lava.analyze(tree)?
+        write(tree, tree.print_mangled(found, form), parts[0], "${parts[1]}.names")?
+        write(tree, tree.print_compressed(found, form), parts[0], "${parts[1]}.compressed")?
     }
     0
+}
+
+priv fn write(
+    tree: lava.Tree,
+    printed: lava.Printed,
+    path: str,
+    out: str,
+) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.write_text(out, std.text.from_utf8_slice(printed.code.view_of())?)?
+    std.sys.write_text("$out.map", printed.source_map(tree, path))?
 }

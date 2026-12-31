@@ -300,3 +300,55 @@ test "a source map" {
     assert map.starts_with("{\"version\":3,\"sources\":[\"a.js\"],\"sourcesContent\":[\"let a =")
     assert map.ends_with("\"names\":[],\"mappings\":\"AAAA,IAAI,EACF,KAAO\"}")
 }
+
+// The name in the source of each word that has another one now, and the names of the source map.
+priv fn renamed(source: str) -> str {
+    let bytes = std.bytes.of_str(source)
+    let (tree, printed) = try {
+        let tree = parse(bytes)?
+        let printed = tree.print_compressed(analyze(tree)?, PrintOptions { has_mappings: true })
+        (move tree, move printed)
+    } catch { error => return "${error.kind}" }
+    let pairs = [
+        "${name_at(printed.code.view_of(), one.at.to_u64())}=${name_at(bytes, one.source.to_u64())}"
+        for one in printed.mappings if one.is_renamed
+    ]
+    "${std.text.join(pairs, " ")}: ${std.text.join(printed.encode_mappings(tree).names, " ")}"
+}
+
+test "a source map has the names of the source" {
+    assert renamed("f((alpha, beta) => alpha + beta)") == "e=alpha t=beta e=alpha t=beta: alpha beta"
+    // Global names stay, and so does the key.
+    assert renamed("f(alpha => ({ alpha, b: gamma }))") == "e=alpha e=alpha: alpha"
+    // After `return` it is the word, and not the space before it.
+    assert renamed("f(function (alpha) { g; return alpha })") == "e=alpha e=alpha: alpha"
+    assert renamed("f(\\u0061b => ab, é => é)") == "e=ab e=ab e=é e=é: ab é"
+}
+
+test "mappings go back when the code does" {
+    let source = b"if (!a) b(); else c()"
+    let tree = parse(source)?
+    let printed = tree.print_compressed(analyze(tree)?, PrintOptions { has_mappings: true })
+    assert text_of_print(printed) == "a?c():b();"
+    let words = [name_at(source, one.source.to_u64()) for one in printed.mappings]
+    assert std.text.join(words, " ") == "a c b"
+    // In the source they are at 5, 18 and 8.
+    let found = printed.encode_mappings(tree)
+    assert std.text.from_utf8_lossy(found.mappings.view_of()) == "AAAK,EAAa,IAAV"
+}
+
+test "places of a source map in any order" {
+    let text = std.text.repeat("ab\né😀c\r\n", 1000)
+    let bytes = std.bytes.of_str(text)
+    let cursor = MapCursor { text: bytes.view_of() }
+    let at: u64 = 0
+    for _ in 0..500 {
+        at = (at * 7 + 4099) % bytes.len()
+        // At the start of a character.
+        while bytes[at] & 0xC0 == 0x80 || bytes[at] == '\n' { at -= 1 }
+        let expected = MapPoint {}
+        move_to(mut expected, bytes, at)
+        let found = find_place(mut cursor, at)
+        assert found.line == expected.line && found.column == expected.column
+    }
+}
