@@ -1,4 +1,4 @@
-import { LavaError, analyze, parse, parsePattern } from "../../npm/src/index.js";
+import { LavaError, analyze, minify, parse, parsePattern } from "../../npm/src/index.js";
 
 // With the stack that Node gives by default: code that is nested too deep for it must fail alone, and not what comes after.
 const WHOLE = JSON.stringify(parse("a = { b: [1] }").program);
@@ -7,7 +7,7 @@ const wrong = [];
 let [failed, passed] = [0, 0];
 for (const count of [500, 1500, 1900, 3000]) {
   for (const [open, inner, close] of deep) {
-    for (const use of [parse, analyze]) {
+    for (const use of [parse, analyze, minify]) {
       try {
         use(open.repeat(count) + inner + close.repeat(count));
         passed++;

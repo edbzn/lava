@@ -1,6 +1,6 @@
 # lava-parser
 
-A parser for JavaScript, TypeScript and JSX, written in [Blood](https://github.com/anomalyco/blood) and compiled to WebAssembly.
+A parser for JavaScript, TypeScript and JSX, and a minifier for JavaScript, written in [Blood](https://github.com/anomalyco/blood) and compiled to WebAssembly.
 The AST is [ESTree](https://github.com/estree/estree).
 
 ```sh
@@ -85,6 +85,41 @@ const { module } = parse('import a, { b as c } from "x"; export const d = 1;');
 
 module.imports.map((one) => one.local); // ["a", "c"]
 module.exports[0].name; // "d"
+```
+
+## Minify
+
+`minify` shortens JavaScript:
+
+```js
+import { minify } from "lava-parser";
+
+const source = "function first(list) { if (list.length === 0) { return undefined } return list[0] }";
+const { code, map } = minify(source, { sourceType: "script", sourceMap: true });
+
+code; // "function first(e){return e.length===0?void 0:e[0]}"
+map.names; // ["list"]
+```
+
+| Option | Values | Default |
+| --- | --- | --- |
+| `path`, `lang`, `sourceType` | As above, without TypeScript, `"function"` and `"expression"` | |
+| `sourceMap` | `true` to create a source map | `false` |
+| `comments` | `false` to drop comments with a license too, and those that tools read | `true` |
+| `annotations` | `false` to drop `/* @__PURE__ */` and the like | `true` |
+
+In webpack or Rspack, with [terser-webpack-plugin](https://github.com/webpack/terser-webpack-plugin):
+
+```js
+new TerserPlugin({
+  minify: async (input, sourceMap, { module }) => {
+    const { minify } = await import("lava-parser");
+    const [[path, source]] = Object.entries(input);
+    const sourceType = module ? "module" : "script";
+    const { code, map } = minify(source, { path, lang: "js", sourceType, sourceMap: Boolean(sourceMap), annotations: false });
+    return { code, map: map ?? undefined };
+  },
+});
 ```
 
 ## Regular expressions

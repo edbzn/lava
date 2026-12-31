@@ -65,7 +65,13 @@ priv fn calculate(a: f64, b: f64, operator: Token.Kind) -> Option<f64> {
         .Minus => .Some(a - b),
         .Star => .Some(a * b),
         .Slash => .Some(a / b),
-        .Percent => .Some(a % b),
+        .Percent => {
+            let .Some(x) = small_int(a) else { return .None }
+            let .Some(y) = small_int(b) else { return .None }
+            // `-4 % 2` and `-0 % 2` are `-0`. A fraction would need `fmod`, and C programs `-lm` for it.
+            if a.to_bits() >> 63 != 0 || y == 0 { return .None }
+            .Some((x % (if y < 0 { -y } else { y })).to_f64())
+        },
         .Ampersand | .Bar | .Caret | .ShiftLeft | .ShiftRight | .ShiftRightUnsigned => {
             let .Some(x) = small_int(a) else { return .None }
             let .Some(y) = small_int(b) else { return .None }

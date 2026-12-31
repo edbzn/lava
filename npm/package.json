@@ -1,8 +1,8 @@
 {
   "name": "lava-parser",
   "version": "0.1.0",
-  "description": "A fast parser for JavaScript, TypeScript and JSX",
-  "keywords": ["parser", "javascript", "typescript", "jsx", "ast", "estree", "scope", "wasm"],
+  "description": "A fast parser for JavaScript, TypeScript and JSX, and a minifier",
+  "keywords": ["parser", "javascript", "typescript", "jsx", "ast", "estree", "scope", "minify", "wasm"],
   "homepage": "https://lava.lostcoords.com",
   "repository": { "type": "git", "url": "git+https://github.com/lostcoords/lava.git", "directory": "npm" },
   "bugs": "https://github.com/lostcoords/lava/issues",

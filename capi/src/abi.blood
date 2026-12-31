@@ -22,6 +22,14 @@ priv struct Found {
     last_place: lava.Location = START,
     semantics: Option<lava.Semantics> = .None,
     record: Option<Record> = .None,
+    minified: Option<Minified> = .None,
+}
+
+priv struct Minified {
+    code: std.bytes.Bytes,
+    mappings: std.bytes.Bytes,
+    // With a zero after each.
+    names: std.bytes.Bytes,
 }
 
 // Runs `use` with the tree of a handle. A trap in it would lose the tree, so each `use` checks its numbers first.
@@ -460,7 +468,42 @@ priv fn flat_import(name: lava.ImportName) -> (ImportKind, Option<lava.NodeId>) 
     }
 }
 
-/// Frees a tree with its semantics and module record. The handle and all arrays of the tree become invalid.
+/// Runs `Tree.print_compressed` on a tree that `lava_abi_analyze` succeeded for. `options` has a bit for each of
+/// `has_comments`, `has_annotations` and `has_mappings`, the first in the lowest bit. Writes three pairs to `out`: the
+/// code, the mappings of a source map, and its names with a zero byte after each. Returns false if the source is not
+/// JavaScript, or a single function or expression.
+@export("lava_abi_minify")
+pub fn minify(handle: u64, options: u32, out: std.ffi.MutPtr<u64>) -> bool {
+    provide { std.Unsafe } {
+        with_tree(handle) { tree, mut found =>
+            let .Some(all) = found.semantics else { return false }
+            let .Program { goal, .. } = tree.node(tree.root()).data else { return false }
+            let is_program = goal is .Script | .Module | .FunctionBody
+            if tree.dialect != .JavaScript || !is_program || found.recovers { return false }
+            let form = lava.PrintOptions {
+                has_comments: options & 1 != 0,
+                has_annotations: options & 2 != 0,
+                has_mappings: options & 4 != 0,
+            }
+            let printed = tree.print_compressed(all, form)
+            let encoded = printed.encode_mappings(tree)
+            let names = std.bytes.Bytes.new()
+            for name in encoded.names {
+                names.push_str(name)
+                names.push_byte('\0')
+            }
+            // As for all others, the arrays stay where they are when their owner moves.
+            let made = Minified { code: printed.code, mappings: encoded.mappings, names: move names }
+            put(out, 0, made.code.view_of())
+            put(out, 1, made.mappings.view_of())
+            put(out, 2, made.names.view_of())
+            found.minified = .Some(move made)
+            true
+        }
+    }
+}
+
+/// Frees a tree with its semantics, module record and minified code. The handle and all its arrays become invalid.
 @export("lava_abi_free")
 pub fn free(handle: u64) { std.hot.box_drop<Parsed>(handle) }
 

@@ -133,7 +133,7 @@ export function lavaOf(module) {
       throw error;
     }
   };
-  return { parse: guarded("parse"), analyze: guarded("analyze"), parsePattern: guarded("parsePattern") };
+  return { parse: guarded("parse"), analyze: guarded("analyze"), minify: guarded("minify"), parsePattern: guarded("parsePattern") };
 }
 
 /** The functions on one instance. @param {WebAssembly.Exports} wasm */
@@ -289,10 +289,12 @@ function functionsOf(wasm) {
     const redeclarations = Array.from({ length: againCount }, (_, i) => ({ symbol: symbols[words[again / 4 + 2 * i]], node: nodeOf(words[again / 4 + 2 * i + 1]) }));
     return { scopes, symbols, references, redeclarations };
   }
+
   /** Parses, and gives what `use` makes of the tree before its memory is free. */
-  function read(source, options, isAnalyzed) {
+  function withTree(source, options, use) {
     if (typeof source !== "string") throw new TypeError("The source is not a string");
-    const { goal, dialect, hasJsx, bodyStart } = numbersOf(source, options);
+    const numbers = numbersOf(source, options);
+    const { goal, dialect, hasJsx, bodyStart } = numbers;
     let length = 0;
     const evalPlace = PLACES.reduce((bits, one, i) => bits | (options.evalPlace?.[one] ? 1 << i : 0), 0);
     const handle = withText(source, (place, size) => withBytes(bytesOf((options.privateNames ?? []).map((one) => one.replace(/^#/, ""))), (names, namesLength) =>
@@ -303,12 +305,23 @@ function functionsOf(wasm) {
     const toUnit = units ?? ((at) => at);
     if (handle === 0n) throw failure(toUnit);
     try {
+      return use(handle, toUnit, units, numbers);
+    } finally {
+      wasm.lava_abi_free(handle);
+    }
+  }
+
+  function resolveNames(handle, parameters, toUnit) {
+    const isRight = withBytes(bytesOf(parameters), (names, length) => wasm.lava_abi_analyze(handle, out, wrong, message, ROOM, names, length));
+    if (!isRight) throw failure(toUnit);
+    look();
+  }
+
+  function read(source, options, isAnalyzed) {
+    return withTree(source, options, (handle, toUnit, units, { goal, dialect }) => {
       const [nodes, , count, , lists, , , , comments, , commentCount] = words.subarray(out / 4, out / 4 + 12);
       // First, as it may make the memory grow.
-      const isRight = !isAnalyzed || withBytes(bytesOf(options.parameters ?? []), (names, length) =>
-        wasm.lava_abi_analyze(handle, out, wrong, message, ROOM, names, length));
-      if (!isRight) throw failure(toUnit);
-      look();
+      if (isAnalyzed) resolveNames(handle, options.parameters ?? [], toUnit);
       const found = isAnalyzed ? words.slice(out / 4, out / 4 + 20) : null;
       const facts = wasm.lava_abi_facts(handle, out);
       look();
@@ -334,9 +347,30 @@ function functionsOf(wasm) {
       // `textOf` wrote there.
       words.set(found, out / 4);
       return Object.assign(result, semanticsOf(builder.made, nodes));
-    } finally {
-      wasm.lava_abi_free(handle);
-    }
+    });
+  }
+
+  function minify(source, { path, lang, sourceType, sourceMap = false, comments: hasComments = true, annotations = true }) {
+    // In UTF-8 it would become another character, and the code another program.
+    if (typeof source === "string" && !source.isWellFormed()) throw new TypeError("The source has a half of a surrogate pair");
+    return withTree(source, { path, lang, sourceType }, (handle, toUnit, _, { goal, dialect }) => {
+      if (dialect !== 0) throw new TypeError("minify takes JavaScript only");
+      if (goal > GOALS.commonjs) throw new TypeError(`minify does not take the sourceType "${sourceType}"`);
+      const [comments, , commentCount] = words.subarray(out / 4 + 8, out / 4 + 11);
+      const records = words.slice(comments / 4, (comments + commentCount * COMMENT) / 4);
+      resolveNames(handle, [], toUnit);
+      const isDone = wasm.lava_abi_minify(handle, (hasComments ? 1 : 0) | (annotations ? 2 : 0) | (sourceMap ? 4 : 0), out);
+      look();
+      if (!isDone) throw new Error("lava_abi_minify refused a tree");
+      const [code, , codeLength, , mappings, , mappingsLength, , names, , namesLength] = words.slice(out / 4, out / 4 + 12);
+      const textAt = (at, length) => decoder.decode(raw.subarray(at, at + length));
+      const map = sourceMap
+        ? { version: 3, sources: [path ?? "source.js"], sourcesContent: [source], names: textAt(names, namesLength).split("\0").slice(0, -1), mappings: textAt(mappings, mappingsLength) }
+        : null;
+      const result = { code: textAt(code, codeLength), map };
+      withComments(result, records, source, toUnit);
+      return result;
+    });
   }
 
   function parsePattern(source, flags = "") {
@@ -373,5 +407,6 @@ function functionsOf(wasm) {
     parsePattern,
     parse: (source, options = {}) => read(source, options, false),
     analyze: (source, options = {}) => read(source, options, true),
+    minify: (source, options = {}) => minify(source, options),
   };
 }

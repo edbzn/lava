@@ -110,6 +110,52 @@ export function parse(source: string, options?: Options): ParseResult;
  */
 export function analyze(source: string, options?: AnalyzeOptions): AnalyzeResult;
 
+export interface MinifyOptions {
+  /** The file name. Its extension decides the default of `sourceType`, and the source map refers to it. */
+  path?: string;
+  /** `"jsx"` keeps the JSX. TypeScript is not supported. Default: from the extension of `path`, else `"js"`. */
+  lang?: "js" | "jsx";
+  /** Default: `"commonjs"` if `path` ends in `.cjs`, else `"module"`. The globals of a `"script"` keep their names. */
+  sourceType?: "module" | "script" | "commonjs";
+  /** True to create a source map. Default: `false`. */
+  sourceMap?: boolean;
+  /** False to drop all comments. By default those with a license stay, and those that other tools read. */
+  comments?: boolean;
+  /**
+   * False to drop the comments that only help to minify, such as `#__PURE__`. By default they stay, as a bundler may
+   * read the code next.
+   */
+  annotations?: boolean;
+}
+
+export interface MinifyResult {
+  code: string;
+  /** `null` without the option `sourceMap`. */
+  map: SourceMap | null;
+  /** All comments of the source, also those that are not in the code. */
+  comments: Comment[];
+}
+
+/** https://tc39.es/ecma426/ */
+export interface SourceMap {
+  version: 3;
+  /** The option `path`, or `"source.js"`. */
+  sources: string[];
+  sourcesContent: string[];
+  /** The names in the source of variables that have a short one now. */
+  names: string[];
+  mappings: string;
+}
+
+/**
+ * Shortens JavaScript: white space, names of local variables, expressions and statements. Drops code that never runs
+ * and variables that nothing reads. Throws a `LavaError` for the first syntax error.
+ *
+ * The code does the same as before, but the `name` and the text of functions may change, and a call after
+ * `#__PURE__` goes if nothing needs its result.
+ */
+export function minify(source: string, options?: MinifyOptions): MinifyResult;
+
 /**
  * Parses a RegExp pattern, without its slashes. Throws a `LavaError` on a syntax error. Of the `flags`, only `u` and
  * `v` matter. The AST has the format of @eslint-community/regexpp, so its types apply:
