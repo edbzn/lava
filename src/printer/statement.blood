@@ -11,9 +11,11 @@ priv fn print_statements(tree: Tree, mut p: Printer, list: ListId) {
 priv fn print_braces(tree: Tree, mut p: Printer, list: ListId) {
     put(mut p, "{")
     let opened = p.out.len()
+    let before = allow_in(mut p)
     p.indent += 1
     print_statements(tree, mut p, list)
     p.indent -= 1
+    p.refuses_in = before
     close_brace(mut p, opened)
 }
 
@@ -126,10 +128,11 @@ priv fn print_statement(tree: Tree, mut p: Printer, id: NodeId) {
 }
 
 priv fn print_expression_statement(tree: Tree, mut p: Printer, expression: NodeId) {
-    // Without its type, `"use strict" as any` would be a directive.
-    let is_bare = p.erases && !(data_of(tree, expression) is .String { .. })
-        && data_of(tree, without_casts(tree, expression)) is .String { .. }
+    // Without its parentheses or its type, `("use strict")` or `"use strict" as any` would be a directive.
+    let inner = if p.sets_parens { bare(tree, p, expression) } else { without_casts(tree, expression) }
+    let is_bare = (p.erases || p.sets_parens) && inner != expression && data_of(tree, inner) is .String { .. }
     if is_bare { put(mut p, "(") }
+    note_start(mut p, .Statement)
     print_node(tree, mut p, expression)
     if is_bare { put(mut p, ")") }
 }
@@ -159,17 +162,21 @@ priv fn print_variables(tree: Tree, mut p: Printer, id: NodeId) {
         is_first = false
         if value is .Some(expression) {
             put_spaced(mut p, "=")
-            print_node(tree, mut p, expression)
+            print_node(tree, mut p, expression, .Assignment)
         }
     }
 }
 
 priv fn print_for_target(tree: Tree, mut p: Printer, id: NodeId) {
+    let before = p.refuses_in
+    p.refuses_in = true
     if data_of(tree, id) is .Variables { .. } {
         begin(tree, mut p, start_of(tree, id))
-        return print_variables(tree, mut p, id)
+        print_variables(tree, mut p, id)
+    } else {
+        print_node(tree, mut p, id)
     }
-    print_node(tree, mut p, id)
+    p.refuses_in = before
 }
 
 priv fn print_for(tree: Tree, mut p: Printer, clauses: NodeId, body: NodeId) {
@@ -200,7 +207,7 @@ priv fn print_for_each(
     put(mut p, "(")
     print_for_target(tree, mut p, target)
     put_spaced(mut p, link)
-    print_node(tree, mut p, object)
+    print_node(tree, mut p, object, if link == "of" { Power.Assignment } else { Power.None })
     put(mut p, ")")
     print_nested(tree, mut p, body)
 }

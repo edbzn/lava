@@ -18,9 +18,9 @@ test "local variables get short names" {
     let cases: Vec<(str, str)> = [
         ("function f(first, second) { return first + second }", "function f(e,t){return e+t}"),
         ("(one, two) => { let three = one; two(three) }", "(e,t)=>{let n=e;t(n)};"),
-        ("(one => two => one(two))", "(e=>t=>e(t));"),
+        ("(one => two => one(two))", "e=>t=>e(t);"),
         // The inner one can use the name again.
-        ("(one => two => two)", "(e=>e=>e);"),
+        ("(one => two => two)", "e=>e=>e;"),
         ("(one) => { { let two; two } { let three; three } one }", "e=>{{let e;e}{let e;e}e};"),
         ("(function name() { name() })", "(function e(){e()});"),
         ("(class Name { a = Name })", "(class e{a=e});"),

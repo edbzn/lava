@@ -41,7 +41,7 @@ test "tokens that would become another one stay apart" {
         ("0x1.a", "1 .a;"),
         ("a < !--b", "a<! --b;"),
         ("typeof a", "typeof a;"),
-        ("typeof(a)", "typeof(a);"),
+        ("typeof(a)", "typeof a;"),
         ("void 0", "void 0;"),
         ("a in b", "a in b;"),
         ("'a' in b", "\"a\"in b;"),
@@ -53,6 +53,71 @@ test "tokens that would become another one stay apart" {
     assert std.text.join(wrong, "\n") == ""
     assert minified("a < <b/>", Options { has_jsx: true }) == "a< <b/>;"
     assert minified("a! = b; a! == b", TYPED) == "a! =b;a! ==b;"
+}
+
+test "minified code has the parentheses that it needs" {
+    let same = [
+        "(a,b).c", "(a=b).c", "(a?b:c).d", "(a||b)()", "(a+b)[c]", "(-a).b", "(a++).b", "(a=>b)()", "(a+b)*c",
+        "a-(b-c)", "a&&(b&&c)", "(a,b)?c:d", "(a?b:c)?d:e", "a?(b,c):d", "a=(b,c)", "a((b,c))", "[(a,b)]",
+        "({a:(b,c)})", "(-a)**b", "(a**b)**c", "a**-b", "++a**b", "a++**b", "(a||b)??c", "a??(b||c)", "(a??b)||c",
+        "a??(b??c)", "(a?.b).c", "(a?.b)()", "(a?.b)`c`", "new(a())", "new(a().b)", "new(a.b().c)(d)", "new(a?.b)",
+        "new(import(a))", "new new a()", "new a().b", "new a()()", "new a.b", "!(a in b)", "!a in b", "- -a",
+        "typeof(a+b)", "class A extends(a,b){}", "class A extends a?.b{}", "class A extends(a++){}",
+        // Without a name for the function.
+        "(a)=function(){}", "[(a)=function(){}]=b",
+        "for((let)of a);", "for((async)of a);",
+        "({})", "({}).a", "({}).a=b", "({a}=b)", "(function(){})()", "(function(){}).a,b", "(class{}).a",
+        "(async function(){})", "a=>({})", "a=>({}).b", "a=>({b}=c)", "a=>(b,c)", "(a=>b)?c:d", "a=>{}",
+        "for((a in b);;);", "for(var a=(b in c);;);", "for(a=b=>(c in d);;);", "for(a=[b in c];;);",
+        "for(a=b?c in d:(e in f);;);", "for(a=function(){b in c};;);", "for(a=(b,c);;);", "for(a of(b,c));",
+        "for(a in b,c);",
+    ]
+    let wrong = ["$one: ${minified(one)}" for one in same if minified(one) != one && minified(one) != "$one;"]
+    let others: Vec<(str, str)> = [
+        ("((a))", "a;"),
+        ("(a.b)(c)", "a.b(c);"),
+        ("(a = b) ? (c) : (d = e)", "(a=b)?c:d=e;"),
+        ("a = (b = c)", "a=b=c;"),
+        ("(a && b) || (c && d)", "a&&b||c&&d;"),
+        ("(a + b) + c", "a+b+c;"),
+        ("a + (b * c)", "a+b*c;"),
+        ("(a ?? b) ?? c", "a??b??c;"),
+        ("(function () { }())", "(function(){})();"),
+        ("!(function () { })()", "!function(){}();"),
+        ("({ a: 1 }.a)", "({a:1}).a;"),
+        ("({}).a, ({}).b", "({}).a,{}.b;"),
+        ("a => ({ }.b)", "a=>({}).b;"),
+        ("a => (b)", "a=>b;"),
+        ("(new a()).b", "new a().b;"),
+        ("new (a)()", "new a;"),
+        ("new (a.b)(c)", "new a.b(c);"),
+        ("(1).a", "1 .a;"),
+        ("a - (-b)", "a- -b;"),
+        ("a / (/b/)", "a/ /b/;"),
+        ("a < (!--b)", "a<! --b;"),
+        ("if ((a)) { throw (b) }", "if(a){throw b}"),
+        ("for (a of (b)) ;", "for(a of b);"),
+        ("/* @__PURE__ */ (a())", "/* @__PURE__ */a();"),
+        ("/* @__PURE__ */ (function () { })()", "/* @__PURE__ */(function(){})();"),
+        ("0, ('use strict')", "0,\"use strict\";"),
+        ("('use strict')", "(\"use strict\");"),
+    ]
+    for (from, to) in others { if minified(from) != to { wrong.push("$from: ${minified(from)}") } }
+    let options = Options { goal: .Module, has_jsx: true }
+    let modules: Vec<(str, str)> = [
+        ("(await a).b; (await a) ** b; await (a.b)", "(await a).b;(await a)**b;await a.b;"),
+        ("export default (function () { })", "export default(function(){});"),
+        ("export default (class { }.a)", "export default(class{}).a;"),
+        ("export default ({ })", "export default{};"),
+        ("@(a[b]) class A { }", "@(a[b])class A{}"),
+        ("a = (<b/>); (<b/>) < c; a && (<b/>)", "a=<b/>;(<b/>)<c;a&&<b/>;"),
+    ]
+    for (from, to) in modules { if minified(from, options) != to { wrong.push("$from: ${minified(from, options)}") } }
+    assert std.text.join(wrong, "\n") == ""
+    // Types bind in their own way.
+    assert minified("(a as b) & c; (a < b) > (c)", TYPED) == "(a as b)&c;(a<b)>(c);"
+    assert erased("(a as b).c; (a as b, c).d; (<a>b)()") == "a.c;(a,c).d;b();"
+    assert pretty("(a)") == "(a);\n"
 }
 
 test "short numbers" {
@@ -146,7 +211,7 @@ test "comments that tools read" {
     assert minified("a = /* @__PURE__ */ b()") == "a=/* @__PURE__ */b();"
     // A line comment may not swallow the call.
     assert minified("return_ = // #__PURE__\n b()") == "return_=/* #__PURE__*/b();"
-    assert minified("a = /* @__PURE__ */\n  new b") == "a=/* @__PURE__ */new b();"
+    assert minified("a = /* @__PURE__ */\n  new b") == "a=/* @__PURE__ */new b;"
     assert minified("import(/* webpackChunkName: 'a' */ 'b')") == "import(/* webpackChunkName: 'a' */\"b\");"
     assert minified("a; // b\n/* c */ d /** e */") == "a;d;"
     assert minified("/*! a */ b(/*! c */); d") == "/*! a */b();/*! c */d;"
@@ -162,7 +227,7 @@ test "erased types" {
         ("let a: b = c as d", "let a=c;"),
         ("function f<T>(this: T, a?: b, ...c: d[]): e { }", "function f(a,...c){}"),
         ("type A = b; interface C { } declare let d: e; f", "f;"),
-        ("a!.b; a satisfies b; a<b>(c); new a<b>", "a.b;a;a(c);new a();"),
+        ("a!.b; a satisfies b; a<b>(c); new a<b>", "a.b;a;a(c);new a;"),
         ("a?.<b>(c); a?.b!.c", "a?.(c);a?.b.c;"),
         ("import type a from 'b'; import { type c, d } from 'e'", "import{d}from\"e\";"),
         ("import { type a } from 'b'", "import{}from\"b\";"),

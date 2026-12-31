@@ -13,7 +13,8 @@ priv fn print_module_item(tree: Tree, mut p: Printer, id: NodeId) {
             put(mut p, "default")
             space(mut p)
             if is_declared(tree, value) { return print_statement(tree, mut p, value) }
-            print_node(tree, mut p, value)
+            note_start(mut p, .ExportDefault)
+            print_node(tree, mut p, value, .Assignment)
             end_line(mut p)
         },
         .ExportNames { specifiers, source, is_type } => {
@@ -50,7 +51,8 @@ priv fn print_module_item(tree: Tree, mut p: Printer, id: NodeId) {
             refuse_erasing(tree, mut p, id)
             put(mut p, "export")
             put_spaced(mut p, "=")
-            print_node(tree, mut p, value)
+            note_start(mut p, .ExportDefault)
+            print_node(tree, mut p, value, .Assignment)
             end_line(mut p)
         },
         .ExportNamespace { name } => {

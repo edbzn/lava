@@ -35,13 +35,20 @@ priv fn push_children(tree: lava.Tree, id: lava.NodeId, skips_empty: bool, mut o
     for child in kept { out.push(child) }
 }
 
+// What is inside its parentheses.
+pub fn bare(tree: lava.Tree, id: lava.NodeId) -> lava.NodeId {
+    let inner = id
+    while tree.node(inner).data is .Parenthesized { expression } { inner = expression }
+    inner
+}
+
 // Whether they are the same but for the order in which the parser made the nodes: in `async\n(b)` the name is first,
-// and in `async (b)` it is last. `skips_empty` leaves out each `;` that is a statement.
+// and in `async (b)` it is last. `skips_empty` leaves out each `;` that is a statement, and parentheses do not count.
 pub fn is_same(a: lava.Tree, b: lava.Tree, skips_empty: bool = false) -> bool {
     let left: Vec<lava.NodeId> = [a.root()]
     let right: Vec<lava.NodeId> = [b.root()]
     while left.len() > 0 && left.len() == right.len() {
-        let (x, y) = (left[left.len() - 1], right[right.len() - 1])
+        let (x, y) = (bare(a, left[left.len() - 1]), bare(b, right[right.len() - 1]))
         left.truncate(left.len() - 1)
         right.truncate(right.len() - 1)
         if shape(a, x) != shape(b, y) { return false }
@@ -69,6 +76,12 @@ pub fn difference(a: lava.Tree, b: lava.Tree) -> Option<str> {
     .None
 }
 
+priv fn count_parens(tree: lava.Tree) -> u64 {
+    let count: u64 = 0
+    for node in tree.nodes() { if node.data is .Parenthesized { .. } { count += 1 } }
+    count
+}
+
 // Prints `tree`, reads that again, and prints it once more.
 priv fn problem(tree: lava.Tree, options: lava.Options, is_minified: bool) -> Option<str> {
     let form = lava.PrintOptions { is_minified }
@@ -82,6 +95,7 @@ priv fn problem(tree: lava.Tree, options: lava.Options, is_minified: bool) -> Op
         },
     }
     if difference(tree, again) is .Some(found) && !is_same(tree, again) { return .Some(found) }
+    if count_parens(again) > count_parens(tree) { return .Some("more parentheses") }
     if again.print(form).code.view_of() != code { return .Some("printed again it is not the same") }
     .None
 }

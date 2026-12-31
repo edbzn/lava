@@ -79,7 +79,8 @@ pub fn problem(tree: lava.Tree, before: lava.Semantics, options: lava.Options, i
     let left: Vec<lava.NodeId> = [tree.root()]
     let right: Vec<lava.NodeId> = [again.root()]
     while left.len() > 0 && left.len() == right.len() {
-        let (x, y) = (left[left.len() - 1], right[right.len() - 1])
+        let x = lava.print.bare(tree, left[left.len() - 1])
+        let y = lava.print.bare(again, right[right.len() - 1])
         left.truncate(left.len() - 1)
         right.truncate(right.len() - 1)
         let at = tree.node(x).start

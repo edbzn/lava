@@ -3,19 +3,41 @@ namespace lava
 // Prints any node but a statement or a member. A long `a + b + c` or `a.b().c()` is as deep as it is long, as all
 // before the last operator is its first part. So first parts are kept in a list, and only the others recurse: they are
 // as deep as the parser allows.
-priv fn print_node(tree: Tree, mut p: Printer, id: NodeId) {
+//
+// An operator that binds less than `least` gets parentheses. Without `Printer.sets_parens` they stay as in the source.
+priv fn print_node(tree: Tree, mut p: Printer, id: NodeId, least: Power = .None) {
     let outside = p.chain.len()
     let first = id
-    while first_part(data_of(tree, first)) is .Some(part) {
-        p.chain.push(first)
+    let power = least
+    let is_target = false
+    loop {
+        if p.sets_parens {
+            first = strip_parens(tree, mut p, first, power, is_target)
+            if needs_parens(tree, p, first, power) {
+                begin(tree, mut p, start_of(tree, first))
+                put(mut p, "(")
+                p.chain.push(.None)
+            }
+        }
+        let data = data_of(tree, first)
+        let .Some(part) = first_part(data) else { break }
+        p.chain.push(.Some(first))
         first = part
+        if p.sets_parens { power = least_of_first(tree, p, data) }
+        is_target = data is .Assignment { .. } | .Default { .. }
     }
     begin(tree, mut p, start_of(tree, first))
-    print_first(tree, mut p, first)
+    if data_of(tree, first) is .New { callee, arguments } {
+        let is_alone = p.chain.len() == outside
+        let is_object = if is_alone { least >= .Member } else { is_object_of(tree, p.chain[p.chain.len() - 1]) }
+        print_new(tree, mut p, callee, arguments, p.sets_parens && !is_object)
+    } else {
+        print_first(tree, mut p, first)
+    }
     while p.chain.len() > outside {
         let outer = p.chain[p.chain.len() - 1]
         p.chain.truncate(p.chain.len() - 1)
-        print_rest(tree, mut p, outer)
+        if outer is .Some(node) { print_rest(tree, mut p, node) } else { put(mut p, ")") }
     }
 }
 
@@ -51,21 +73,23 @@ priv fn print_rest(tree: Tree, mut p: Printer, id: NodeId) {
     match data_of(tree, id) {
         .Binary { right, operator, .. } | .Logical { right, operator, .. } => {
             put_spaced(mut p, operator.name())
-            print_node(tree, mut p, right)
+            print_node(tree, mut p, right, least_of_right(operator))
         },
         .Assignment { value, operator, .. } => {
             put_spaced(mut p, operator.name())
-            print_node(tree, mut p, value)
+            print_node(tree, mut p, value, .Assignment)
         },
         .Default { value, .. } => {
             put_spaced(mut p, "=")
-            print_node(tree, mut p, value)
+            print_node(tree, mut p, value, .Assignment)
         },
         .Conditional { consequent, alternate, .. } => {
             put_spaced(mut p, "?")
-            print_node(tree, mut p, consequent)
+            let before = allow_in(mut p)
+            print_node(tree, mut p, consequent, .Assignment)
+            p.refuses_in = before
             put_spaced(mut p, ":")
-            print_node(tree, mut p, alternate)
+            print_node(tree, mut p, alternate, .Assignment)
         },
         .Member { property, is_optional, .. } => {
             put(mut p, if is_optional { "?." } else { "." })
@@ -73,7 +97,9 @@ priv fn print_rest(tree: Tree, mut p: Printer, id: NodeId) {
         },
         .Index { index, is_optional, .. } => {
             put(mut p, if is_optional { "?.[" } else { "[" })
+            let before = allow_in(mut p)
             print_node(tree, mut p, index)
+            p.refuses_in = before
             put(mut p, "]")
         },
         .Call { callee, arguments, is_optional } => {
@@ -105,7 +131,8 @@ priv fn print_typed_rest(tree: Tree, mut p: Printer, id: NodeId) {
         },
         .Instantiation { arguments, .. } => {
             let count = p.chain.len()
-            let is_optional = count > 0 && data_of(tree, p.chain[count - 1]) is .Call { is_optional: true, .. }
+            let outer = if count > 0 { p.chain[count - 1] } else { Option<NodeId>.None }
+            let is_optional = outer is .Some(call) && data_of(tree, call) is .Call { is_optional: true, .. }
             if is_optional { put(mut p, "?.") }
             print_type_arguments(tree, mut p, arguments)
         },
@@ -138,13 +165,22 @@ priv fn print_first(tree: Tree, mut p: Printer, id: NodeId) {
             put_source(tree, mut p, id)
             p.regexp_end = p.out.len()
         },
-        .Template { parts } => for part in tree.list(parts) { print_node(tree, mut p, part) },
+        .Template { parts } => {
+            let before = allow_in(mut p)
+            for part in tree.list(parts) { print_node(tree, mut p, part) }
+            p.refuses_in = before
+        },
         .Array { elements } | .ArrayPattern { elements } => print_elements(tree, mut p, id, elements),
         .Hole => (),
-        .Object { properties } | .ObjectPattern { properties } => print_properties(tree, mut p, id, properties),
+        .Object { properties } => {
+            let is_wrapped = open_at_start(mut p, true)
+            print_properties(tree, mut p, id, properties)
+            if is_wrapped { put(mut p, ")") }
+        },
+        .ObjectPattern { properties } => print_properties(tree, mut p, id, properties),
         .Spread { argument: inner } | .Rest { target: inner } => {
             put(mut p, "...")
-            print_node(tree, mut p, inner)
+            print_node(tree, mut p, inner, .Assignment)
         },
         .Property { key, value, is_computed, is_shorthand }
         | .PatternProperty { key, value, is_computed, is_shorthand } => {
@@ -153,7 +189,7 @@ priv fn print_first(tree: Tree, mut p: Printer, id: NodeId) {
                 put(mut p, ":")
                 space(mut p)
             }
-            print_node(tree, mut p, value)
+            print_node(tree, mut p, value, .Assignment)
         },
         .ObjectMethod { key, function, kind, is_computed } =>
             print_method(tree, mut p, key, function, kind, is_computed),
@@ -163,22 +199,21 @@ priv fn print_first(tree: Tree, mut p: Printer, id: NodeId) {
             put(mut p, ")")
         },
         .Sequence { expressions } => print_list(tree, mut p, expressions),
-        .Unary { argument, operator } | .Update { argument, operator, .. } => {
+        .Unary { argument, operator } => {
             put(mut p, operator.name())
-            print_node(tree, mut p, argument)
+            print_node(tree, mut p, argument, .Unary)
         },
-        .New { callee, arguments } => {
-            put(mut p, "new")
-            print_operand(tree, mut p, callee)
-            print_arguments(tree, mut p, arguments)
+        .Update { argument, operator, .. } => {
+            put(mut p, operator.name())
+            print_node(tree, mut p, argument, .Member)
         },
         .Await { argument } => {
             put(mut p, "await")
-            print_operand(tree, mut p, argument)
+            print_operand(tree, mut p, argument, .Unary)
         },
         .Yield { argument, is_delegate } => {
             put(mut p, if is_delegate { "yield*" } else { "yield" })
-            if argument is .Some(value) { print_operand(tree, mut p, value) }
+            if argument is .Some(value) { print_operand(tree, mut p, value, .Assignment) }
         },
         .ImportCall { source, options, phase } => {
             put(mut p, "import")
@@ -188,25 +223,37 @@ priv fn print_first(tree: Tree, mut p: Printer, id: NodeId) {
                 .Defer => put(mut p, ".defer"),
             }
             put(mut p, "(")
-            print_node(tree, mut p, source)
+            let before = allow_in(mut p)
+            print_node(tree, mut p, source, .Assignment)
             if options is .Some(value) { print_next(tree, mut p, value) }
+            p.refuses_in = before
             put(mut p, ")")
         },
         .ImportMeta => put(mut p, "import.meta"),
         .NewTarget => put(mut p, "new.target"),
         .FunctionExpression { name, signature, body } => {
+            let is_wrapped = open_at_start(mut p, false)
             print_function(tree, mut p, name, signature)
             print_body(tree, mut p, body)
+            if is_wrapped { put(mut p, ")") }
         },
         .Arrow { signature, body } => print_arrow(tree, mut p, signature, body),
-        .ClassExpression { name, parent, members } => print_class(tree, mut p, name, parent, members),
+        .ClassExpression { name, parent, members } => {
+            let is_wrapped = open_at_start(mut p, false)
+            print_class(tree, mut p, name, parent, members)
+            if is_wrapped { put(mut p, ")") }
+        },
         .Decorated { decorators, item } => {
+            let is_wrapped = open_at_start(mut p, false)
             print_decorators(tree, mut p, decorators)
             print_node(tree, mut p, item)
+            if is_wrapped { put(mut p, ")") }
         },
         .Decorator { expression } => {
             put(mut p, "@")
-            print_node(tree, mut p, expression)
+            // It can only be a name with `.b` and one `(c)`, or else in parentheses.
+            let is_wrapped = data_of(tree, expression) is .Parenthesized { .. }
+            if is_wrapped { print_first(tree, mut p, expression) } else { print_node(tree, mut p, expression) }
         },
         .TypeAssertion { type, expression } => print_assertion(tree, mut p, type, expression),
         .JsxElement { .. } | .JsxFragment { .. } | .JsxExpression { .. } | .JsxSpread { .. } | .JsxNamespacedName { .. }
@@ -222,32 +269,45 @@ priv fn variable_of(tree: Tree, value: NodeId) -> NodeId {
 }
 
 // After a word such as `await`.
-priv fn print_operand(tree: Tree, mut p: Printer, id: NodeId) {
+priv fn print_operand(tree: Tree, mut p: Printer, id: NodeId, least: Power = .None) {
     space(mut p)
-    print_node(tree, mut p, id)
+    print_node(tree, mut p, id, least)
 }
 
 priv fn print_next(tree: Tree, mut p: Printer, id: NodeId) {
     put(mut p, ",")
-    print_operand(tree, mut p, id)
+    print_operand(tree, mut p, id, .Assignment)
+}
+
+// `new a` needs no `()` if nothing follows that would belong to `a`.
+priv fn print_new(tree: Tree, mut p: Printer, callee: NodeId, arguments: ListId, is_last: bool) {
+    put(mut p, "new")
+    let has_call = p.sets_parens && holds_call(tree, p, callee)
+    if has_call { put(mut p, "(") }
+    print_operand(tree, mut p, callee, if has_call { Power.None } else { Power.Member })
+    if has_call { put(mut p, ")") }
+    if !is_last || tree.list(arguments).len() > 0 { print_arguments(tree, mut p, arguments) }
 }
 
 priv fn print_list(tree: Tree, mut p: Printer, list: ListId) {
     let is_first = true
     for item in tree.list(list) {
-        if is_first { print_node(tree, mut p, item) } else { print_next(tree, mut p, item) }
+        if is_first { print_node(tree, mut p, item, .Assignment) } else { print_next(tree, mut p, item) }
         is_first = false
     }
 }
 
 priv fn print_arguments(tree: Tree, mut p: Printer, list: ListId) {
     put(mut p, "(")
+    let before = allow_in(mut p)
     print_list(tree, mut p, list)
+    p.refuses_in = before
     put(mut p, ")")
 }
 
 priv fn print_elements(tree: Tree, mut p: Printer, id: NodeId, elements: ListId) {
     put(mut p, "[")
+    let before = allow_in(mut p)
     let items = tree.list(elements)
     let is_open = is_on_lines(tree, p, id, elements)
     if is_open { p.indent += 1 }
@@ -258,7 +318,7 @@ priv fn print_elements(tree: Tree, mut p: Printer, id: NodeId, elements: ListId)
             if !is_open && !is_hole { space(mut p) }
         }
         if is_open { break_line(mut p) }
-        print_node(tree, mut p, items[i])
+        print_node(tree, mut p, items[i], .Assignment)
         // `[a, ,]` has two, and the last `,` counts for nothing.
         if is_hole && i + 1 == items.len() { put(mut p, ",") }
     }
@@ -266,6 +326,7 @@ priv fn print_elements(tree: Tree, mut p: Printer, id: NodeId, elements: ListId)
         p.indent -= 1
         break_line(mut p)
     }
+    p.refuses_in = before
     put(mut p, "]")
 }
 
@@ -273,6 +334,7 @@ priv fn print_properties(tree: Tree, mut p: Printer, id: NodeId, properties: Lis
     let items = tree.list(properties)
     if items.len() == 0 { return put(mut p, "{}") }
     put(mut p, "{")
+    let before = allow_in(mut p)
     let is_open = is_on_lines(tree, p, id, properties)
     if is_open { p.indent += 1 }
     for i in 0..items.len() {
@@ -286,6 +348,7 @@ priv fn print_properties(tree: Tree, mut p: Printer, id: NodeId, properties: Lis
     } else {
         space(mut p)
     }
+    p.refuses_in = before
     put(mut p, "}")
 }
 
@@ -306,7 +369,9 @@ priv fn print_key(tree: Tree, mut p: Printer, key: NodeId, is_computed: bool) {
         .ComputedKey { expression } => print_key(tree, mut p, expression, true),
         _ if is_computed => {
             put(mut p, "[")
-            print_node(tree, mut p, key)
+            let before = allow_in(mut p)
+            print_node(tree, mut p, key, .Assignment)
+            p.refuses_in = before
             put(mut p, "]")
         },
         _ => print_node(tree, mut p, key),

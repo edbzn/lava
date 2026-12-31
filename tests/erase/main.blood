@@ -1,6 +1,6 @@
 namespace lava.erase
 
-priv fn problem(source: [u8], path: str, goal: str, wanted: str) -> Option<str>
+priv fn problem(source: [u8], path: str, goal: str, wanted: str, is_minified: bool) -> Option<str>
     needs { std.sys.Fs }
     fails { std.sys.IoError }
 {
@@ -8,7 +8,7 @@ priv fn problem(source: [u8], path: str, goal: str, wanted: str) -> Option<str>
     let tree = lava.parse(source, lava.trees.options_of(path, goal, "TypeScript")) catch {
         lava.Error { .. } => return .None,
     }
-    let printed = tree.print_javascript() catch {
+    let printed = tree.print_javascript(lava.PrintOptions { is_minified }) catch {
         lava.NotErasable { at } => return if wanted is "refused" | "-" { .None } else { .Some("refused at $at") },
     }
     // Node leaves `<T>a` alone as it could not keep the places, and lava writes `(a)`.
@@ -38,7 +38,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError,
         let parts = line.split(" ")
         count += 1
         let source = std.sys.Fs.read(parts[1])?
-        if problem(source, parts[1], parts[0], parts[2])? is .Some(found) { wrong.push("$line: $found") }
+        for is_minified in [false, true] {
+            let form = if is_minified { "minified" } else { "pretty" }
+            if problem(source, parts[1], parts[0], parts[2], is_minified)? is .Some(found) {
+                wrong.push("$line $form: $found")
+            }
+        }
     }
     std.sys.write_text("target/erase/wrong.txt", std.text.join(wrong, "\n"))?
     std.sys.Stdio.write_out("$count files, ${wrong.len()} wrong\n")?

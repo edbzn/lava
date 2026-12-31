@@ -41,12 +41,12 @@ priv fn print_jsx(tree: Tree, mut p: Printer, id: NodeId) {
         },
         .JsxExpression { expression } => {
             put(mut p, "{")
-            if expression is .Some(value) { print_node(tree, mut p, value) }
+            if expression is .Some(value) { print_node(tree, mut p, value, .Assignment) }
             put(mut p, "}")
         },
         .JsxSpread { argument } => {
             put(mut p, "{...")
-            print_node(tree, mut p, argument)
+            print_node(tree, mut p, argument, .Assignment)
             put(mut p, "}")
         },
         _ => (),

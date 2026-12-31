@@ -1,0 +1,169 @@
+/// Where an expression needs parentheses.
+/// https://tc39.es/ecma262/#sec-ecmascript-language-expressions
+namespace lava
+
+// What the code at `Printer.start` may not start with.
+@repr(u8)
+@derive(Copy, Eq)
+priv enum StartKind {
+    // `{`, `function` or `class`
+    Statement,
+    // `{`
+    ArrowBody,
+    // `function` or `class`
+    ExportDefault,
+}
+
+// The code that is printed next is the start of a statement or the like.
+@inline
+priv fn note_start(mut p: Printer, kind: StartKind) {
+    p.start = p.out.len()
+    p.start_kind = kind
+}
+
+// Writes a `(` if a `{`, or else a `function` or `class`, would be read as something else here.
+priv fn open_at_start(mut p: Printer, is_brace: bool) -> bool {
+    let is_wrapped = is_at_start(p, is_brace)
+    if is_wrapped { put(mut p, "(") }
+    is_wrapped
+}
+
+@inline
+priv fn is_at_start(p: Printer, is_brace: bool) -> bool {
+    p.sets_parens && p.start == p.out.len()
+        && (p.start_kind == .Statement || (p.start_kind == .ArrowBody) == is_brace)
+}
+
+// What is inside the parentheses, and inside what only TypeScript has if that is erased.
+priv fn strip_parens(tree: Tree, mut p: Printer, id: NodeId, least: Power, is_target: bool) -> NodeId {
+    let inner = id
+    while without_parens(tree, p, inner) is .Some(next) {
+        let data = data_of(tree, inner)
+        if data is .Parenthesized { .. } && has_to_stay(tree, p, next, least, is_target) { return inner }
+        begin(tree, mut p, start_of(tree, inner))
+        inner = next
+    }
+    inner
+}
+
+@inline
+priv fn without_parens(tree: Tree, p: Printer, id: NodeId) -> Option<NodeId> {
+    match data_of(tree, id) {
+        .Parenthesized { expression } => .Some(expression),
+        .NonNull { expression } | .As { expression, .. } | .Satisfies { expression, .. }
+        | .TypeAssertion { expression, .. } | .Instantiation { expression, .. } if p.erases => .Some(expression),
+        _ => .None,
+    }
+}
+
+priv fn bare(tree: Tree, p: Printer, id: NodeId) -> NodeId {
+    let inner = id
+    while without_parens(tree, p, inner) is .Some(next) { inner = next }
+    inner
+}
+
+// Parentheses that mean something, though all operators bind as well without them.
+priv fn has_to_stay(tree: Tree, p: Printer, inner: NodeId, least: Power, is_target: bool) -> bool {
+    match data_of(tree, inner) {
+        // `(a) = function () { }` gives the function no name, and `for ((let) of a)` and `for ((async) of a)` have
+        // another meaning without them.
+        .Reference { .. } => {
+            let node = tree.node(inner)
+            let text = tree.source[node.start.to_u64()..node.end.to_u64()]
+            is_target || text == b"let" || text == b"async"
+        },
+        // `<a/> < b` looks like two elements.
+        .JsxElement { .. } | .JsxFragment { .. } => least > .BitOr,
+        _ => false,
+    }
+}
+
+priv fn needs_parens(tree: Tree, p: Printer, id: NodeId, least: Power) -> bool {
+    let data = data_of(tree, id)
+    if power_of(data) < least { return true }
+    match data {
+        // The `in` would be that of the loop.
+        .Binary { operator: .In, .. } => p.refuses_in,
+        .Assignment { target, .. } =>
+            is_at_start(p, true) && data_of(tree, bare(tree, p, target)) is .ObjectPattern { .. },
+        _ => false,
+    }
+}
+
+// How much the operator of an expression binds. `Member` for all that never needs parentheses.
+@inline
+priv fn power_of(data: Node.Data) -> Power {
+    match data {
+        .Sequence { .. } => .Sequence,
+        .Assignment { .. } | .Arrow { .. } | .Yield { .. } => .Assignment,
+        .Conditional { .. } => .Conditional,
+        .Binary { operator, .. } | .Logical { operator, .. } => power_of_operator(operator),
+        .Unary { .. } | .Await { .. } => .Unary,
+        // `(a?.b).c` is not `a?.b.c`.
+        .Update { .. } | .Chain { .. } => .Postfix,
+        _ => .Member,
+    }
+}
+
+priv fn power_of_operator(operator: Token.Kind) -> Power {
+    match operator {
+        .Coalesce => .Coalesce,
+        .OrOr => .Or,
+        .AndAnd => .And,
+        _ => binary_power(operator),
+    }
+}
+
+// For the child that `first_part` gives.
+priv fn least_of_first(tree: Tree, p: Printer, data: Node.Data) -> Power {
+    match data {
+        .Binary { operator: .StarStar, .. } => .Postfix,
+        // `a || b ?? c` is an error.
+        .Logical { left, operator: .Coalesce, .. } =>
+            if data_of(tree, bare(tree, p, left)) is .Logical { operator: .Coalesce, .. } { .Coalesce } else { .BitOr },
+        .Binary { operator, .. } | .Logical { operator, .. } => power_of_operator(operator),
+        .Conditional { .. } => .Coalesce,
+        .Chain { .. } => .None,
+        _ => .Member,
+    }
+}
+
+priv fn least_of_right(operator: Token.Kind) -> Power {
+    match operator {
+        .StarStar => .Exponent,
+        .Coalesce => .BitOr,
+        _ => Power.of(power_of_operator(operator).index() + 1),
+    }
+}
+
+// Whether `outer`, whose first part is printed now, is `a.b`, `a[b]`, `a()` or a tagged template.
+priv fn is_object_of(tree: Tree, outer: Option<NodeId>) -> bool {
+    let .Some(id) = outer else { return false }
+    data_of(tree, id) is .Member { .. } | .Index { .. } | .Call { .. } | .TaggedTemplate { .. }
+}
+
+// `new (a().b)` is not `new a().b`.
+priv fn holds_call(tree: Tree, p: Printer, callee: NodeId) -> bool {
+    let part = callee
+    loop {
+        match data_of(tree, bare(tree, p, part)) {
+            .Member { object, .. } | .Index { object, .. } => part = object,
+            .TaggedTemplate { tag, .. } => part = tag,
+            .Call { .. } | .ImportCall { .. } => return true,
+            _ => return false,
+        }
+    }
+}
+
+// The parent of a class may be `a?.b`, but not `a++`.
+priv fn least_of_parent(tree: Tree, p: Printer, parent: NodeId) -> Power {
+    if data_of(tree, bare(tree, p, parent)) is .Chain { .. } { .Postfix } else { .Member }
+}
+
+// Between brackets of any kind an `in` is never that of a loop. Gives what `Printer.refuses_in` has to be after them.
+@inline
+priv fn allow_in(mut p: Printer) -> bool {
+    let before = p.refuses_in
+    p.refuses_in = false
+    before
+}

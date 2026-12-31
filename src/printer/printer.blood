@@ -42,8 +42,15 @@ priv struct Printer {
     regexp_end: u64 = 0,
     whole_end: u64 = 0,
     mappings: Vec<Mapping> = [],
-    // The nodes whose first part is being printed: see `print_node`.
-    chain: Vec<NodeId> = [],
+    // The nodes whose first part is being printed: see `print_node`. `.None` is a `)`.
+    chain: Vec<Option<NodeId>> = [],
+    // Writes the parentheses that the code needs, and not those of the source.
+    sets_parens: bool,
+    // See `note_start`.
+    start: u64 = std.u64.MAX,
+    start_kind: StartKind = .Statement,
+    // In the head of a `for`, where `a in b` needs parentheses.
+    refuses_in: bool = false,
     refused: Option<u32> = .None,
     // Each holds indices into `Tree.comments`, and how many of them are done.
     notes: Vec<u32> = [],
@@ -57,7 +64,8 @@ priv struct Printer {
 
 /// The source text of `tree`. It gives the same tree when parsed again with the same options. Names, templates and
 /// RegExp literals are copied from the source, so escapes stay as they are. Parentheses stay too. Minified code has the
-/// shortest text for each number and string, with letters in UTF-8 instead of escapes.
+/// shortest text for each number and string, with letters in UTF-8 instead of escapes. Minified JavaScript only has the
+/// parentheses that it needs.
 pub fn Tree.print(tree: Tree, options: PrintOptions = PrintOptions {}) -> Printed {
     let printer = print_program(tree, options, false, ShortNames {})
     let Printer { out, mappings, .. } = move printer
@@ -98,6 +106,8 @@ priv fn print_program(tree: Tree, options: PrintOptions, erases: bool, move shor
         is_minified: options.is_minified,
         has_mappings: options.has_mappings,
         erases,
+        // Types have rules of their own: `(a as b) & c` or `(a < b) > (c)`.
+        sets_parens: options.is_minified && (erases || tree.dialect == .JavaScript),
         short,
     }
     if options.has_comments { sort_comments(tree, mut printer) }
@@ -263,6 +273,7 @@ priv fn find_next_note(tree: Tree, mut p: Printer) {
 
 @inline(never)
 priv fn print_notes(tree: Tree, mut p: Printer, start: u32) {
+    let is_at_start = p.start == p.out.len()
     while start >= p.next_note {
         let comment = tree.comments[p.notes[p.notes_done].to_u64()]
         p.notes_done += 1
@@ -272,6 +283,7 @@ priv fn print_notes(tree: Tree, mut p: Printer, start: u32) {
         let is_next = comment.attached_to == start || between.all({ c => std.text.is_ascii_space(c) })
         if is_next { print_note(tree, mut p, comment) }
     }
+    if is_at_start { p.start = p.out.len() }
 }
 
 // As a block comment on one line: after `return` a line break would end the statement.

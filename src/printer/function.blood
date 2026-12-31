@@ -49,12 +49,14 @@ priv fn print_signature(tree: Tree, mut p: Printer, id: NodeId, sign: str, is_ar
     let has_generics = items.len() > 0 && data_of(tree, items[0]) is .TypeParameters { .. }
     if has_generics && !p.erases { print_generics(tree, mut p, items[0], is_arrow) }
     put(mut p, "(")
+    let before = allow_in(mut p)
     let count: u64 = 0
     for i in (if has_generics { 1u64 } else { 0u64 })..items.len() {
         if p.erases && data_of(tree, items[i]) is .ThisParameter { .. } { continue }
         if count > 0 { print_next(tree, mut p, items[i]) } else { print_node(tree, mut p, items[i]) }
         count += 1
     }
+    p.refuses_in = before
     put(mut p, ")")
     print_returns(tree, mut p, returns, sign)
 }
@@ -88,7 +90,8 @@ priv fn print_arrow(tree: Tree, mut p: Printer, signature: NodeId, body: NodeId)
     space(mut p)
     put(mut p, "=>")
     if data_of(tree, body) is .FunctionBody { .. } { return print_body(tree, mut p, body) }
-    print_operand(tree, mut p, body)
+    note_start(mut p, .ArrowBody)
+    print_operand(tree, mut p, body, .Assignment)
 }
 
 // The one parameter of `a => b`, which needs no parentheses.
@@ -117,12 +120,13 @@ priv fn print_class(tree: Tree, mut p: Printer, name: Option<NodeId>, parent: Op
     if super is .Some(expression) {
         space(mut p)
         put(mut p, "extends")
-        print_operand(tree, mut p, expression)
+        print_operand(tree, mut p, expression, if p.sets_parens { least_of_parent(tree, p, expression) } else { .None })
     }
     if implements is .Some(types) && !p.erases { print_operand(tree, mut p, types) }
     space(mut p)
     put(mut p, "{")
     let opened = p.out.len()
+    let before = allow_in(mut p)
     p.indent += 1
     for member in tree.list(members) {
         if p.erases && is_erased_member(tree, member) { continue }
@@ -131,6 +135,7 @@ priv fn print_class(tree: Tree, mut p: Printer, name: Option<NodeId>, parent: Op
         print_member(tree, mut p, member, NO_MODIFIERS)
     }
     p.indent -= 1
+    p.refuses_in = before
     close_brace(mut p, opened)
 }
 
@@ -178,7 +183,7 @@ priv fn print_member(tree: Tree, mut p: Printer, id: NodeId, words: TypeModifier
             print_key(tree, mut p, key, is_computed)
             if value is .Some(expression) {
                 put_spaced(mut p, "=")
-                print_node(tree, mut p, expression)
+                print_node(tree, mut p, expression, .Assignment)
             }
             end_line(mut p)
         },
